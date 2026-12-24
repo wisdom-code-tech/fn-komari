@@ -202,6 +202,38 @@ func buildShimScript(prefix string) string {
 		`patchURLProp(typeof HTMLScriptElement!=="undefined"&&HTMLScriptElement.prototype,"src");` +
 		`patchURLProp(typeof HTMLImageElement!=="undefined"&&HTMLImageElement.prototype,"src");` +
 		`patchURLProp(typeof HTMLSourceElement!=="undefined"&&HTMLSourceElement.prototype,"src");` +
+		`if(window.open){` +
+		`var origWinOpen=window.open;` +
+		`window.open=function(u){` +
+		`var args=Array.prototype.slice.call(arguments);` +
+		`if(typeof u==="string"){args[0]=add(u);}` +
+		`else if(typeof URL!=="undefined"&&u instanceof URL){args[0]=add(u.toString());}` +
+		`return origWinOpen.apply(this,args);` +
+		`};` +
+		`}` +
+		`try{` +
+		`var cd=Object.getOwnPropertyDescriptor(Document.prototype,"cookie")||Object.getOwnPropertyDescriptor(HTMLDocument.prototype,"cookie");` +
+		`if(cd&&cd.set&&cd.get){` +
+		`Object.defineProperty(document,"cookie",{configurable:true,enumerable:true,get:function(){return cd.get.call(document);},set:function(v){` +
+		`if(typeof v==="string"){v=v.replace(/;\s*path=\/(?=\s*(?:;|$))/i,"; path="+P+"/");}` +
+		`return cd.set.call(document,v);` +
+		`}});` +
+		`}` +
+		`}catch(e){}` +
+		`document.addEventListener("click",function(e){` +
+		`var a=e.target&&e.target.closest?e.target.closest("a[href]"):null;` +
+		`if(!a)return;` +
+		`var raw=a.getAttribute("href");` +
+		`if(!raw||raw.charAt(0)!=="/"||raw.charAt(1)==="/"||raw===P||raw.indexOf(P+"/")===0)return;` +
+		`if((a.target&&a.target!=="_self")||a.hasAttribute("download")||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button===1){` +
+		`a.setAttribute("href",add(raw));` +
+		`return;` +
+		`}` +
+		`if(!e.defaultPrevented&&e.button===0){` +
+		`e.preventDefault();` +
+		`window.location.assign(add(raw));` +
+		`}` +
+		`});` +
 		`})();</script>`
 }
 
@@ -212,8 +244,6 @@ var (
 	jsVitePreloadRe  = regexp.MustCompile(`(\breturn\s*)(["'])/(["']\s*\+\s*)([A-Za-z_$][\w$]*)([},;)\s])`)
 	jsModuleBustRe   = regexp.MustCompile(`(\b(?:from|import)\s*\(?\s*)(["'])(\.\.?/[^"'?\s]+\.m?js)(["'])`)
 	jsAssetBaseRe    = regexp.MustCompile(`(\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*)(["'])/(["']\s*;\s*return\s*\x60\$\{)`)
-	jsLocNavRe       = regexp.MustCompile(`(\blocation\.(?:assign|replace)\s*\(\s*)(["'])(/[^"'\\]*)`)
-	jsLocHrefRe      = regexp.MustCompile(`(\blocation\.href\s*=\s*)(["'])(/[^"'\\]*)`)
 	jsRRDestructRe   = regexp.MustCompile(`(\{pathname:([A-Za-z_$][\w$]*),search:[A-Za-z_$][\w$]*,hash:[A-Za-z_$][\w$]*\}=[A-Za-z_$][\w$]*\|\|[A-Za-z_$][\w$]*\.location);`)
 	cssURLRe         = regexp.MustCompile(`(?i)(url\(\s*["']?)(/[^"')]+)`)
 	cspFrameAncRe    = regexp.MustCompile(`(?i)(^|;\s*)frame-ancestors[^;]*`)
@@ -275,6 +305,188 @@ func isIdentChar(b byte) bool {
 
 func isSpaceByte(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+// skipJSStringOrComment advances past a JS string literal, template literal, or
+// line/block comment starting at index i, returning the next index (or i if none).
+func skipJSStringOrComment(src []byte, i int) int {
+	n := len(src)
+	if i >= n {
+		return i
+	}
+	c := src[i]
+	if c == '\'' || c == '"' || c == '`' {
+		quote := c
+		i++
+		for i < n {
+			if src[i] == '\\' {
+				i += 2
+				continue
+			}
+			if quote != '`' && src[i] == '\n' {
+				return i + 1
+			}
+			if src[i] == quote {
+				return i + 1
+			}
+			i++
+		}
+		return n
+	}
+	if c == '/' && i+1 < n && src[i+1] == '/' {
+		i += 2
+		for i < n && src[i] != '\n' {
+			i++
+		}
+		return i
+	}
+	if c == '/' && i+1 < n && src[i+1] == '*' {
+		i += 2
+		for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
+			i++
+		}
+		if i+1 < n {
+			return i + 2
+		}
+		return n
+	}
+	return i
+}
+
+// rewriteLocationMutations wraps ALL assignments to location.href = <expr> and ALL calls
+// to location.assign(<expr>) / location.replace(<expr>) with (window.__FN_ADD__||String)(...),
+// including dynamic expressions like `window.location.href = loggedIn ? "/admin/dashboard" : o`.
+func rewriteLocationMutations(src []byte) []byte {
+	if !bytes.Contains(src, []byte("location.")) {
+		return src
+	}
+	n := len(src)
+	var out bytes.Buffer
+	out.Grow(n + 128)
+	lastCopy := 0
+	i := 0
+
+	matchProp := func(pos int, prop string) bool {
+		return pos+len(prop) <= n && string(src[pos:pos+len(prop)]) == prop &&
+			(pos+len(prop) == n || !isIdentChar(src[pos+len(prop)]))
+	}
+
+	for i < n {
+		if next := skipJSStringOrComment(src, i); next != i {
+			i = next
+			continue
+		}
+		if src[i] == 'l' && (i == 0 || !isIdentChar(src[i-1])) && i+9 <= n && string(src[i:i+9]) == "location." {
+			propPos := i + 9
+			// Case 1: location.href = <expr>
+			if matchProp(propPos, "href") {
+				q := propPos + 4
+				for q < n && isSpaceByte(src[q]) {
+					q++
+				}
+				// Plain assignment "=" only (not "==", "===", "=>").
+				if q < n && src[q] == '=' && (q+1 >= n || (src[q+1] != '=' && src[q+1] != '>')) {
+					rhsStart := q + 1
+					for rhsStart < n && isSpaceByte(src[rhsStart]) {
+						rhsStart++
+					}
+					if rhsStart < n && !bytes.HasPrefix(src[rhsStart:], []byte("(window.__FN_ADD__")) {
+						depth := 0
+						k := rhsStart
+						for k < n {
+							if next := skipJSStringOrComment(src, k); next != k {
+								k = next
+								continue
+							}
+							ch := src[k]
+							if ch == '(' || ch == '[' || ch == '{' {
+								depth++
+							} else if ch == ')' || ch == ']' || ch == '}' {
+								if depth == 0 {
+									break
+								}
+								depth--
+							} else if depth == 0 && (ch == ';' || ch == ',') {
+								break
+							}
+							k++
+						}
+						if k > rhsStart {
+							out.Write(src[lastCopy : q+1])
+							out.WriteString("(window.__FN_ADD__||String)(")
+							out.Write(src[rhsStart:k])
+							out.WriteByte(')')
+							lastCopy = k
+							i = k
+							continue
+						}
+					}
+				}
+			}
+
+			// Case 2: location.assign(<arg>) or location.replace(<arg>)
+			callLen := 0
+			if matchProp(propPos, "assign") {
+				callLen = 6
+			} else if matchProp(propPos, "replace") {
+				callLen = 7
+			}
+			if callLen > 0 {
+				q := propPos + callLen
+				for q < n && isSpaceByte(src[q]) {
+					q++
+				}
+				if q < n && src[q] == '(' {
+					argStart := q + 1
+					for argStart < n && isSpaceByte(src[argStart]) {
+						argStart++
+					}
+					if argStart < n && !bytes.HasPrefix(src[argStart:], []byte("(window.__FN_ADD__")) {
+						depth := 1
+						k := q + 1
+						firstComma := -1
+						for k < n && depth > 0 {
+							if next := skipJSStringOrComment(src, k); next != k {
+								k = next
+								continue
+							}
+							ch := src[k]
+							if ch == '(' || ch == '[' || ch == '{' {
+								depth++
+							} else if ch == ')' || ch == ']' || ch == '}' {
+								depth--
+								if depth == 0 {
+									break
+								}
+							} else if depth == 1 && ch == ',' && firstComma < 0 {
+								firstComma = k
+							}
+							k++
+						}
+						if depth == 0 && k > argStart {
+							argEnd := k
+							if firstComma > argStart {
+								argEnd = firstComma
+							}
+							out.Write(src[lastCopy : q+1])
+							out.WriteString("(window.__FN_ADD__||String)(")
+							out.Write(src[argStart:argEnd])
+							out.WriteByte(')')
+							lastCopy = argEnd
+							i = argEnd
+							continue
+						}
+					}
+				}
+			}
+		}
+		i++
+	}
+	if lastCopy == 0 {
+		return src
+	}
+	out.Write(src[lastCopy:])
+	return out.Bytes()
 }
 
 // rewriteLocationPathname wraps read occurrences of [chain.]location.pathname
@@ -487,27 +699,9 @@ func rewriteJS(body []byte, prefix string) []byte {
 	out = absModRe.ReplaceAll(out, []byte("${1}${2}${3}?fnk="+cacheBustToken+"${4}"))
 	// Rewrite chunk-assetPath base: const e="/";return`${...` -> const e="<prefix>/";return`${...`
 	out = jsAssetBaseRe.ReplaceAll(out, []byte("${1}${2}"+prefix+"/${3}"))
-	// Rewrite location.assign("/") / location.replace("/...") / location.href="/" to stay inside gateway prefix.
-	rewriteLocTarget := func(re *regexp.Regexp, data []byte) []byte {
-		return re.ReplaceAllFunc(data, func(match []byte) []byte {
-			sub := re.FindSubmatch(match)
-			if len(sub) != 4 {
-				return match
-			}
-			lead, quote, val := sub[1], sub[2], string(sub[3])
-			if strings.HasPrefix(val, "//") || val == prefix || strings.HasPrefix(val, prefix+"/") {
-				return match
-			}
-			var b bytes.Buffer
-			b.Write(lead)
-			b.Write(quote)
-			b.WriteString(prefix)
-			b.WriteString(val)
-			return b.Bytes()
-		})
-	}
-	out = rewriteLocTarget(jsLocNavRe, out)
-	out = rewriteLocTarget(jsLocHrefRe, out)
+	// Rewrite ALL location.href = <expr> and location.assign/replace(<expr>) mutations
+	// (including dynamic expressions like `window.location.href = loggedIn ? "/admin/dashboard" : o`).
+	out = rewriteLocationMutations(out)
 	// Fix React Router createBrowserHistory destructuring:
 	//   {pathname:f,search:h,hash:p}=u||r.location;
 	// Without stripping here, React Router matches "/app/fn-komari/install" and renders 404.
@@ -743,21 +937,7 @@ func newHandler(cfg Config) http.Handler {
 
 	origDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
-		origHost := req.Host
-		if fwdHost := strings.TrimSpace(req.Header.Get("X-Forwarded-Host")); fwdHost != "" {
-			// Behind fnOS nginx, X-Forwarded-Host carries the real browser host[:port].
-			if origHost == "" || origHost == "unix" || origHost == "localhost" {
-				origHost = fwdHost
-			}
-		}
-		origProto := req.Header.Get("X-Forwarded-Proto")
-		if origProto == "" {
-			if req.TLS != nil {
-				origProto = "https"
-			} else {
-				origProto = "http"
-			}
-		}
+		isWS := isWebSocketRequest(req)
 
 		// Strip gateway prefix if present.
 		if cfg.GatewayPrefix != "" && strings.HasPrefix(req.URL.Path, cfg.GatewayPrefix+"/") {
@@ -773,36 +953,40 @@ func newHandler(cfg Config) http.Handler {
 		origDirector(req)
 		req.Host = cfg.UpstreamURL.Host
 
-		if origHost != "" {
-			req.Header.Set("X-Forwarded-Host", origHost)
-		}
-		req.Header.Set("X-Forwarded-Proto", origProto)
+		// Align Host, Origin, Referer, and forwarded host/proto headers consistently with the
+		// loopback upstream so Komari's cors_origin_check_enabled (CheckOrigin on POST /api/rpc2,
+		// WS /api/rpc2, and WS /api/admin/client/*/terminal) never 403s due to fnOS nginx port
+		// stripping ($host without :20001) or HTTPS-to-HTTP scheme mismatch.
+		// Cross-site requests are already blocked upfront via Sec-Fetch-Site check.
+		upstreamOrigin := cfg.UpstreamURL.Scheme + "://" + cfg.UpstreamURL.Host
+		req.Header.Del("X-Forwarded-Host")
+		req.Header.Del("X-Forwarded-Proto")
+		req.Header.Del("Forwarded")
 		if cfg.GatewayPrefix != "" {
 			req.Header.Set("X-Forwarded-Prefix", cfg.GatewayPrefix)
 		}
-		// Keep loopback responses uncompressed so HTML/JS/CSS rewriting is straightforward and fast.
-		if !isWebSocketRequest(req) {
-			req.Header.Del("Accept-Encoding")
-		}
-		// Rewrite same-origin Origin / Referer headers to match upstream host so Komari's
-		// cors_origin_check_enabled accepts proxied POST /api/rpc2 and WebSocket upgrades
-		// while still rejecting genuine cross-origin requests.
-		if origin := req.Header.Get("Origin"); origin != "" {
-			if ou, err := url.Parse(origin); err == nil && (origHost == "" || strings.EqualFold(ou.Host, origHost)) {
-				ou.Scheme = cfg.UpstreamURL.Scheme
-				ou.Host = cfg.UpstreamURL.Host
-				req.Header.Set("Origin", ou.String())
-			}
+		if req.Header.Get("Origin") != "" {
+			req.Header.Set("Origin", upstreamOrigin)
 		}
 		if ref := req.Header.Get("Referer"); ref != "" {
-			if ru, err := url.Parse(ref); err == nil && origHost != "" && strings.EqualFold(ru.Host, origHost) {
+			if ru, err := url.Parse(ref); err == nil {
 				ru.Scheme = cfg.UpstreamURL.Scheme
 				ru.Host = cfg.UpstreamURL.Host
 				if cfg.GatewayPrefix != "" && strings.HasPrefix(ru.Path, cfg.GatewayPrefix+"/") {
 					ru.Path = strings.TrimPrefix(ru.Path, cfg.GatewayPrefix)
 				}
 				req.Header.Set("Referer", ru.String())
+			} else {
+				req.Header.Set("Referer", upstreamOrigin+"/")
 			}
+		}
+
+		if isWS {
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", "websocket")
+		} else {
+			// Keep loopback responses uncompressed so HTML/JS/CSS rewriting is straightforward and fast.
+			req.Header.Del("Accept-Encoding")
 		}
 	}
 
@@ -921,6 +1105,11 @@ func newHandler(cfg Config) http.Handler {
 				return
 			}
 		}
+		// Block genuine browser cross-site CSRF / CSWSH requests upfront via Sec-Fetch-Site.
+		if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+			http.Error(w, "Forbidden: cross-site request blocked", http.StatusForbidden)
+			return
+		}
 
 		// Bare gateway prefix must redirect with trailing slash so relative assets resolve properly.
 		if cfg.GatewayPrefix != "" && r.URL.Path == cfg.GatewayPrefix {
@@ -930,6 +1119,13 @@ func newHandler(cfg Config) http.Handler {
 			}
 			http.Redirect(w, r, target, http.StatusFound)
 			return
+		}
+
+		// Normalize WebSocket hop-by-hop headers on the incoming request BEFORE
+		// ReverseProxy.ServeHTTP inspects upgradeType(r.Header).
+		if isWebSocketRequest(r) {
+			r.Header.Set("Connection", "Upgrade")
+			r.Header.Set("Upgrade", "websocket")
 		}
 
 		proxy.ServeHTTP(w, r)

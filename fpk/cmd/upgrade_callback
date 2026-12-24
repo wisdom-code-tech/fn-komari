@@ -1,0 +1,34 @@
+#!/bin/bash
+set -u
+
+PKG_VAR="${TRIM_PKGVAR:-}"
+TEMP_LOG="${TRIM_TEMP_LOGFILE:-/tmp/fn-komari.err}"
+
+[ -n "$PKG_VAR" ] || {
+    printf '缺少环境变量 TRIM_PKGVAR\n' > "$TEMP_LOG"
+    exit 1
+}
+
+DATA_DIR="${PKG_VAR}/data"
+CONFIG_DIR="${PKG_VAR}/config"
+LOG_DIR="${PKG_VAR}/logs"
+BACKUP_DIR="${PKG_VAR}/backups"
+CONFIG_FILE="${CONFIG_DIR}/komari.env"
+
+mkdir -p "$DATA_DIR" "$CONFIG_DIR" "$LOG_DIR" "$BACKUP_DIR" || {
+    printf '升级后检查目录失败\n' > "$TEMP_LOG"
+    exit 1
+}
+chmod 700 "$CONFIG_DIR" 2>/dev/null || true
+
+# Preserve existing config & database untouched; create defaults only if missing.
+if [ ! -f "$CONFIG_FILE" ]; then
+    umask 077
+    {
+        printf 'KOMARI_HOST=0.0.0.0\n'
+        printf 'KOMARI_PORT=25774\n'
+    } > "$CONFIG_FILE"
+    chmod 600 "$CONFIG_FILE"
+fi
+
+exit 0

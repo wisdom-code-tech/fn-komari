@@ -1,0 +1,42 @@
+# FPK build artifacts & downloaded binaries
+dist/
+build/
+*.fpk
+*.tgz
+SHA256SUMS.txt
+fpk/app/bin/
+fpk/app/app.sock
+fpk/ui/
+
+# Go build & test artifacts
+proxy/komari-proxy
+proxy/komari-proxy-*
+*.exe
+*.test
+*.out
+coverage.*
+
+# Local runtime data & secrets
+*.log
+*.pid
+*.env
+.env*
+.init_username
+.init_password
+backups/
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS & editor files
+.DS_Store
+._*
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

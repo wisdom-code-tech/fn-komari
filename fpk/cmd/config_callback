@@ -1,0 +1,79 @@
+#!/bin/bash
+set -u
+
+APP_DEST="${TRIM_APPDEST:-}"
+PKG_VAR="${TRIM_PKGVAR:-}"
+TEMP_LOG="${TRIM_TEMP_LOGFILE:-/tmp/fn-komari.err}"
+KOMARI_BIN="${APP_DEST}/bin/komari"
+CONFIG_DIR="${PKG_VAR}/config"
+CONFIG_FILE="${CONFIG_DIR}/komari.env"
+LOG_FILE="${PKG_VAR}/logs/komari.log"
+
+fail() {
+    printf '%s\n' "$1" > "$TEMP_LOG"
+    exit 1
+}
+
+[ -n "$PKG_VAR" ] || fail "缺少环境变量 TRIM_PKGVAR"
+
+mkdir -p "$CONFIG_DIR" "${PKG_VAR}/data" "${PKG_VAR}/logs" || fail "创建配置目录失败"
+chmod 700 "$CONFIG_DIR" 2>/dev/null || true
+
+HOST="${wizard_host:-}"
+PORT="${wizard_port:-}"
+NEW_PASS="${wizard_password:-}"
+
+# Fall back to existing values if omitted.
+CUR_HOST="0.0.0.0"
+CUR_PORT="25774"
+if [ -f "$CONFIG_FILE" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        case "$line" in
+            KOMARI_HOST=*) CUR_HOST="${line#KOMARI_HOST=}" ;;
+            KOMARI_PORT=*) CUR_PORT="${line#KOMARI_PORT=}" ;;
+        esac
+    done < "$CONFIG_FILE"
+fi
+
+[ -z "$HOST" ] && HOST="$CUR_HOST"
+[ -z "$PORT" ] && PORT="$CUR_PORT"
+
+if [[ -z "$HOST" || ! "$HOST" =~ ^[][A-Za-z0-9._:-]+$ ]]; then
+    fail "监听地址格式无效: ${HOST}"
+fi
+if [[ ! "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+    fail "监听端口必须是 1 到 65535 之间的整数"
+fi
+
+umask 077
+{
+    printf 'KOMARI_HOST=%s\n' "$HOST"
+    printf 'KOMARI_PORT=%s\n' "$PORT"
+} > "${CONFIG_FILE}.tmp" || fail "更新配置文件失败"
+mv -f "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+chmod 600 "$CONFIG_FILE"
+
+if [ -n "$NEW_PASS" ]; then
+    if [ "${#NEW_PASS}" -lt 6 ]; then
+        fail "新密码长度至少需要 6 位"
+    fi
+    if [ -x "$KOMARI_BIN" ] && [ -f "${PKG_VAR}/data/komari.db" ]; then
+        cd "$PKG_VAR" || fail "无法切换到数据目录: ${PKG_VAR}"
+        if ! "$KOMARI_BIN" chpasswd -p "$NEW_PASS" >> "$LOG_FILE" 2>&1; then
+            fail "重置管理员密码失败，请查看日志: ${LOG_FILE}"
+        fi
+    else
+        printf '%s\n' "$NEW_PASS" > "${CONFIG_DIR}/.init_password" || fail "保存初始化密码失败"
+        chmod 600 "${CONFIG_DIR}/.init_password"
+    fi
+fi
+
+# Restart service cleanly if it was already running so new host/port/password take effect.
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -x "${SCRIPT_DIR}/main" ] && "${SCRIPT_DIR}/main" status >/dev/null 2>&1; then
+    "${SCRIPT_DIR}/main" stop >/dev/null 2>&1 || true
+    "${SCRIPT_DIR}/main" start || fail "应用配置后重启失败"
+fi
+
+exit 0

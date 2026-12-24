@@ -1,0 +1,22 @@
+#!/bin/bash
+set -u
+
+PKG_VAR="${TRIM_PKGVAR:-}"
+
+# Backup database and config before upgrading; never delete or overwrite existing data.
+if [ -n "$PKG_VAR" ] && [ -d "$PKG_VAR" ]; then
+    BACKUP_DIR="${PKG_VAR}/backups"
+    TS="$(date '+%Y%m%d_%H%M%S')"
+    DEST="${BACKUP_DIR}/pre_upgrade_${TS}"
+
+    if [ -f "${PKG_VAR}/data/komari.db" ] || [ -f "${PKG_VAR}/config/komari.env" ]; then
+        mkdir -p "$DEST" 2>/dev/null || true
+        [ -f "${PKG_VAR}/data/komari.db" ] && cp -a "${PKG_VAR}/data/komari.db" "${DEST}/komari.db" 2>/dev/null || true
+        [ -f "${PKG_VAR}/config/komari.env" ] && cp -a "${PKG_VAR}/config/komari.env" "${DEST}/komari.env" 2>/dev/null || true
+
+        # Retain only the latest 5 pre-upgrade backups to avoid unbounded disk usage.
+        ls -1dt "${BACKUP_DIR}"/pre_upgrade_* 2>/dev/null | tail -n +6 | xargs -r rm -rf 2>/dev/null || true
+    fi
+fi
+
+exit 0

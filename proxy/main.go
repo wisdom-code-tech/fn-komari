@@ -1,0 +1,627 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+type Config struct {
+	SocketPath    string
+	GatewayPrefix string
+	UpstreamURL   *url.URL
+	RequireAdmin  bool
+}
+
+func normalizePrefix(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return strings.TrimRight(p, "/")
+}
+
+func loadConfig() (Config, error) {
+	socketPath := strings.TrimSpace(os.Getenv("GATEWAY_SOCKET"))
+	if socketPath == "" {
+		appDest := strings.TrimSpace(os.Getenv("TRIM_APPDEST"))
+		if appDest == "" {
+			return Config{}, errors.New("GATEWAY_SOCKET or TRIM_APPDEST must be set")
+		}
+		socketPath = filepath.Join(appDest, "app.sock")
+	}
+
+	prefix := normalizePrefix(os.Getenv("GATEWAY_PREFIX"))
+	if prefix == "" {
+		prefix = "/app/fn-komari"
+	}
+
+	rawUpstream := strings.TrimSpace(os.Getenv("UPSTREAM_URL"))
+	if rawUpstream == "" {
+		host := strings.TrimSpace(os.Getenv("KOMARI_HOST"))
+		port := strings.TrimSpace(os.Getenv("KOMARI_PORT"))
+		if port == "" {
+			port = "25774"
+		}
+		if host == "" || host == "0.0.0.0" || host == "::" || host == "[::]" {
+			host = "127.0.0.1"
+		}
+		rawUpstream = "http://" + net.JoinHostPort(host, port)
+	}
+	upstreamURL, err := url.Parse(rawUpstream)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid UPSTREAM_URL %q: %w", rawUpstream, err)
+	}
+	if upstreamURL.Scheme == "" || upstreamURL.Host == "" {
+		return Config{}, fmt.Errorf("UPSTREAM_URL %q must include scheme and host", rawUpstream)
+	}
+
+	requireAdmin := true
+	if v := strings.TrimSpace(os.Getenv("REQUIRE_ADMIN")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			requireAdmin = b
+		}
+	}
+
+	return Config{
+		SocketPath:    socketPath,
+		GatewayPrefix: prefix,
+		UpstreamURL:   upstreamURL,
+		RequireAdmin:  requireAdmin,
+	}, nil
+}
+
+// buildShimScript returns a compact script injected at the start of <head>
+// so Komari's SPA (built with base "/") works seamlessly under the fnOS
+// unified gateway subpath inside an iframe without altering upstream binaries.
+func buildShimScript(prefix string) string {
+	return `<script data-fn-komari-shim="1">(function(){` +
+		`var P=` + strconv.Quote(prefix) + `;` +
+		`if(!P||window.__FN_KOMARI_SHIM__)return;` +
+		`window.__FN_KOMARI_SHIM__=true;` +
+		`window.__FN_GATEWAY_PREFIX__=P;` +
+		`function strip(p){` +
+		`if(typeof p!=="string")return p;` +
+		`if(p===P)return "/";` +
+		`if(p.indexOf(P+"/")===0)return p.slice(P.length);` +
+		`return p;` +
+		`}` +
+		`function add(u){` +
+		`if(typeof u!=="string"||!u)return u;` +
+		`if(u===P||u.indexOf(P+"/")===0||u.indexOf(P+"?")===0||u.indexOf(P+"#")===0)return u;` +
+		`if(u.charAt(0)==="/"&&u.charAt(1)!=="/")return P+u;` +
+		`try{` +
+		`if(/^(https?|wss?):\/\//i.test(u)){` +
+		`var parsed=new URL(u,window.location.href);` +
+		`if(parsed.host===window.location.host&&parsed.pathname.indexOf(P+"/")!==0&&parsed.pathname!==P){` +
+		`parsed.pathname=P+parsed.pathname;` +
+		`return parsed.toString();` +
+		`}` +
+		`}` +
+		`}catch(e){}` +
+		`return u;` +
+		`}` +
+		`window.__FN_STRIP__=strip;` +
+		`window.__FN_ADD__=add;` +
+		`var origFetch=window.fetch;` +
+		`if(origFetch){` +
+		`window.fetch=function(input,init){` +
+		`if(typeof input==="string"){input=add(input);}` +
+		`else if(input instanceof URL){input=add(input.toString());}` +
+		`else if(typeof Request!=="undefined"&&input instanceof Request){` +
+		`var nu=add(input.url);` +
+		`if(nu!==input.url){input=new Request(nu,input);}` +
+		`}` +
+		`return origFetch.call(this,input,init);` +
+		`};` +
+		`}` +
+		`var origOpen=XMLHttpRequest.prototype.open;` +
+		`XMLHttpRequest.prototype.open=function(method,u){` +
+		`var args=Array.prototype.slice.call(arguments);` +
+		`args[1]=(u instanceof URL)?add(u.toString()):add(u);` +
+		`return origOpen.apply(this,args);` +
+		`};` +
+		`if(window.WebSocket){` +
+		`var OrigWS=window.WebSocket;` +
+		`var WrappedWS=function(u,protocols){` +
+		`var nu=add((u instanceof URL)?u.toString():u);` +
+		`return arguments.length>1?new OrigWS(nu,protocols):new OrigWS(nu);` +
+		`};` +
+		`WrappedWS.prototype=OrigWS.prototype;` +
+		`WrappedWS.CONNECTING=OrigWS.CONNECTING;` +
+		`WrappedWS.OPEN=OrigWS.OPEN;` +
+		`WrappedWS.CLOSING=OrigWS.CLOSING;` +
+		`WrappedWS.CLOSED=OrigWS.CLOSED;` +
+		`window.WebSocket=WrappedWS;` +
+		`}` +
+		`if(window.EventSource){` +
+		`var OrigES=window.EventSource;` +
+		`var WrappedES=function(u,cfg){` +
+		`var nu=add((u instanceof URL)?u.toString():u);` +
+		`return arguments.length>1?new OrigES(nu,cfg):new OrigES(nu);` +
+		`};` +
+		`WrappedES.prototype=OrigES.prototype;` +
+		`window.EventSource=WrappedES;` +
+		`}` +
+		`var origPush=history.pushState;` +
+		`history.pushState=function(state,title,u){` +
+		`if(typeof u==="string"&&u.charAt(0)==="/"&&u.charAt(1)!=="/"){u=add(u);}` +
+		`return origPush.call(this,state,title,u);` +
+		`};` +
+		`var origReplace=history.replaceState;` +
+		`history.replaceState=function(state,title,u){` +
+		`if(typeof u==="string"&&u.charAt(0)==="/"&&u.charAt(1)!=="/"){u=add(u);}` +
+		`return origReplace.call(this,state,title,u);` +
+		`};` +
+		`})();</script>`
+}
+
+var (
+	htmlAttrRe       = regexp.MustCompile(`(?i)(\b(?:src|href|action|poster|data-src)\s*=\s*)(["'])(/[^"'\\]*)`)
+	headOpenRe       = regexp.MustCompile(`(?i)<head(?:\s[^>]*)?>`)
+	jsRootPathRe     = regexp.MustCompile(`(["'\x60])(/(?:assets|api|themes|images|img|static|fonts|locales|icons|favicon|manifest\.json|manifest\.webmanifest|robots\.txt|sw\.js)[^"'\x60\s)]*)`)
+	jsLocPathnameRe  = regexp.MustCompile(`\b(?:(?:window|self|globalThis|[A-Za-z_$][\w$]*)\.)?location\.pathname\b`)
+	cssURLRe         = regexp.MustCompile(`(?i)(url\(\s*["']?)(/[^"')]+)`)
+	cspFrameAncRe    = regexp.MustCompile(`(?i)(^|;\s*)frame-ancestors[^;]*`)
+	cookiePathRe     = regexp.MustCompile(`(?i)(;\s*Path=)([^;]*)`)
+	cookieDomainRe   = regexp.MustCompile(`(?i);\s*Domain=[^;]*`)
+)
+
+func rewriteHTML(body []byte, prefix string) []byte {
+	if prefix == "" {
+		return body
+	}
+	// Rewrite root-relative HTML attributes.
+	out := htmlAttrRe.ReplaceAllFunc(body, func(match []byte) []byte {
+		sub := htmlAttrRe.FindSubmatch(match)
+		if len(sub) != 4 {
+			return match
+		}
+		attr, quote, val := sub[1], sub[2], string(sub[3])
+		if strings.HasPrefix(val, "//") || val == prefix || strings.HasPrefix(val, prefix+"/") {
+			return match
+		}
+		var b bytes.Buffer
+		b.Write(attr)
+		b.Write(quote)
+		b.WriteString(prefix)
+		b.WriteString(val)
+		return b.Bytes()
+	})
+
+	// Rewrite inline script/style references in HTML gently.
+	shim := []byte(buildShimScript(prefix))
+	if loc := headOpenRe.FindIndex(out); loc != nil {
+		var b bytes.Buffer
+		b.Grow(len(out) + len(shim))
+		b.Write(out[:loc[1]])
+		b.Write(shim)
+		b.Write(out[loc[1]:])
+		out = b.Bytes()
+	} else {
+		out = append(shim, out...)
+	}
+	return out
+}
+
+func rewriteJS(body []byte, prefix string) []byte {
+	if prefix == "" {
+		return body
+	}
+	out := jsRootPathRe.ReplaceAllFunc(body, func(match []byte) []byte {
+		sub := jsRootPathRe.FindSubmatch(match)
+		if len(sub) != 3 {
+			return match
+		}
+		quote, val := sub[1], string(sub[2])
+		if strings.HasPrefix(val, "//") || val == prefix || strings.HasPrefix(val, prefix+"/") {
+			return match
+		}
+		var b bytes.Buffer
+		b.Write(quote)
+		b.WriteString(prefix)
+		b.WriteString(val)
+		return b.Bytes()
+	})
+
+	// Strip gateway prefix on location.pathname reads while leaving assignments intact.
+	locs := jsLocPathnameRe.FindAllIndex(out, -1)
+	if len(locs) > 0 {
+		var b bytes.Buffer
+		b.Grow(len(out) + len(locs)*44)
+		prev := 0
+		for _, loc := range locs {
+			start, end := loc[0], loc[1]
+			b.Write(out[prev:start])
+			expr := out[start:end]
+			rest := bytes.TrimLeft(out[end:], " \t\r\n")
+			isAssign := len(rest) > 0 && rest[0] == '=' && (len(rest) == 1 || (rest[1] != '=' && rest[1] != '>'))
+			if isAssign {
+				b.Write(expr)
+			} else {
+				b.WriteString("(window.__FN_STRIP__?window.__FN_STRIP__(")
+				b.Write(expr)
+				b.WriteString("):")
+				b.Write(expr)
+				b.WriteString(")")
+			}
+			prev = end
+		}
+		b.Write(out[prev:])
+		out = b.Bytes()
+	}
+	return out
+}
+
+func rewriteCSS(body []byte, prefix string) []byte {
+	if prefix == "" {
+		return body
+	}
+	return cssURLRe.ReplaceAllFunc(body, func(match []byte) []byte {
+		sub := cssURLRe.FindSubmatch(match)
+		if len(sub) != 3 {
+			return match
+		}
+		lead, val := sub[1], string(sub[2])
+		if strings.HasPrefix(val, "//") || val == prefix || strings.HasPrefix(val, prefix+"/") {
+			return match
+		}
+		var b bytes.Buffer
+		b.Write(lead)
+		b.WriteString(prefix)
+		b.WriteString(val)
+		return b.Bytes()
+	})
+}
+
+func rewriteLocation(loc string, prefix string, upstream *url.URL) string {
+	if prefix == "" || loc == "" {
+		return loc
+	}
+	if strings.HasPrefix(loc, "/") && !strings.HasPrefix(loc, "//") {
+		if loc == prefix || strings.HasPrefix(loc, prefix+"/") || strings.HasPrefix(loc, prefix+"?") {
+			return loc
+		}
+		return prefix + loc
+	}
+	parsed, err := url.Parse(loc)
+	if err != nil {
+		return loc
+	}
+	if upstream != nil && strings.EqualFold(parsed.Host, upstream.Host) {
+		p := parsed.Path
+		if p == "" {
+			p = "/"
+		}
+		if p != prefix && !strings.HasPrefix(p, prefix+"/") {
+			parsed.Path = prefix + p
+		}
+		return parsed.RequestURI()
+	}
+	return loc
+}
+
+func rewriteSetCookie(cookie string, prefix string, upstream *url.URL) string {
+	if prefix == "" {
+		return cookie
+	}
+	out := cookie
+	if upstream != nil {
+		hostOnly := upstream.Hostname()
+		out = cookieDomainRe.ReplaceAllStringFunc(out, func(m string) string {
+			lower := strings.ToLower(m)
+			if strings.Contains(lower, strings.ToLower(hostOnly)) {
+				return ""
+			}
+			return m
+		})
+	}
+	if cookiePathRe.MatchString(out) {
+		out = cookiePathRe.ReplaceAllStringFunc(out, func(m string) string {
+			sub := cookiePathRe.FindStringSubmatch(m)
+			if len(sub) != 3 {
+				return m
+			}
+			pathVal := strings.TrimSpace(sub[2])
+			if pathVal == "" || pathVal == "/" {
+				return sub[1] + prefix + "/"
+			}
+			if strings.HasPrefix(pathVal, "/") && pathVal != prefix && !strings.HasPrefix(pathVal, prefix+"/") {
+				return sub[1] + prefix + pathVal
+			}
+			return m
+		})
+	} else {
+		out += "; Path=" + prefix + "/"
+	}
+	return out
+}
+
+func relaxCSP(csp string) string {
+	if csp == "" {
+		return ""
+	}
+	updated := cspFrameAncRe.ReplaceAllString(csp, "")
+	updated = strings.Trim(updated, "; ")
+	return updated
+}
+
+func isWebSocketRequest(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+}
+
+func decodeMaybeGzip(resp *http.Response) ([]byte, error) {
+	defer resp.Body.Close()
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		gr, err := gzip.NewReader(resp.Body)
+		if err != nil {
+			return nil, err
+		}
+		defer gr.Close()
+		data, err := io.ReadAll(gr)
+		if err != nil {
+			return nil, err
+		}
+		resp.Header.Del("Content-Encoding")
+		return data, nil
+	}
+	return io.ReadAll(resp.Body)
+}
+
+func writeStartingPage(w http.ResponseWriter, upstream string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	_, _ = fmt.Fprintf(w, `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="2">
+<title>Komari 正在启动</title>
+<style>
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#0f172a;color:#e2e8f0}
+  .card{padding:32px 36px;border-radius:16px;background:rgba(30,41,59,.92);border:1px solid rgba(148,163,184,.2);text-align:center;max-width:420px;box-shadow:0 20px 50px rgba(0,0,0,.35)}
+  .spinner{width:34px;height:34px;border:3px solid rgba(56,189,248,.25);border-top-color:#38bdf8;border-radius:50%%;margin:0 auto 16px;animation:spin .9s linear infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  h1{font-size:18px;margin:0 0 8px}
+  p{font-size:13px;color:#94a3b8;margin:0;line-height:1.6}
+  code{color:#7dd3fc}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="spinner"></div>
+    <h1>Komari 服务正在启动中…</h1>
+    <p>无法连接到后端 <code>%s</code>，页面将每 2 秒自动重试。</p>
+  </div>
+</body>
+</html>`, htmlEscape(upstream))
+}
+
+func htmlEscape(s string) string {
+	r := strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+		`"`, "&quot;",
+		"'", "&#39;",
+	)
+	return r.Replace(s)
+}
+
+func newHandler(cfg Config) http.Handler {
+	proxy := httputil.NewSingleHostReverseProxy(cfg.UpstreamURL)
+	proxy.Transport = &http.Transport{
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          128,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+
+	origDirector := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		origHost := req.Host
+		origProto := req.Header.Get("X-Forwarded-Proto")
+		if origProto == "" {
+			if req.TLS != nil {
+				origProto = "https"
+			} else {
+				origProto = "http"
+			}
+		}
+
+		// Strip gateway prefix if present.
+		if cfg.GatewayPrefix != "" && strings.HasPrefix(req.URL.Path, cfg.GatewayPrefix+"/") {
+			req.URL.Path = strings.TrimPrefix(req.URL.Path, cfg.GatewayPrefix)
+			if req.URL.RawPath != "" && strings.HasPrefix(req.URL.RawPath, cfg.GatewayPrefix+"/") {
+				req.URL.RawPath = strings.TrimPrefix(req.URL.RawPath, cfg.GatewayPrefix)
+			}
+		}
+		if req.URL.Path == "" {
+			req.URL.Path = "/"
+		}
+
+		origDirector(req)
+		req.Host = cfg.UpstreamURL.Host
+
+		if origHost != "" {
+			req.Header.Set("X-Forwarded-Host", origHost)
+		}
+		req.Header.Set("X-Forwarded-Proto", origProto)
+		if cfg.GatewayPrefix != "" {
+			req.Header.Set("X-Forwarded-Prefix", cfg.GatewayPrefix)
+		}
+		// Keep loopback responses uncompressed so HTML/JS/CSS rewriting is straightforward and fast.
+		if !isWebSocketRequest(req) {
+			req.Header.Del("Accept-Encoding")
+		}
+		// Adjust same-origin WebSocket Origin header to match upstream host so origin checks pass.
+		if isWebSocketRequest(req) {
+			if origin := req.Header.Get("Origin"); origin != "" {
+				if ou, err := url.Parse(origin); err == nil && (strings.EqualFold(ou.Host, origHost) || origHost == "") {
+					ou.Scheme = cfg.UpstreamURL.Scheme
+					ou.Host = cfg.UpstreamURL.Host
+					req.Header.Set("Origin", ou.String())
+				}
+			}
+		}
+	}
+
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		// Allow fnOS desktop iframe embedding.
+		resp.Header.Del("X-Frame-Options")
+		if csp := resp.Header.Get("Content-Security-Policy"); csp != "" {
+			if relaxed := relaxCSP(csp); relaxed != "" {
+				resp.Header.Set("Content-Security-Policy", relaxed)
+			} else {
+				resp.Header.Del("Content-Security-Policy")
+			}
+		}
+
+		// Rewrite redirects to stay inside the gateway prefix.
+		if loc := resp.Header.Get("Location"); loc != "" {
+			resp.Header.Set("Location", rewriteLocation(loc, cfg.GatewayPrefix, cfg.UpstreamURL))
+		}
+
+		// Scope cookies cleanly under the gateway prefix.
+		if cookies := resp.Header.Values("Set-Cookie"); len(cookies) > 0 {
+			resp.Header.Del("Set-Cookie")
+			for _, c := range cookies {
+				resp.Header.Add("Set-Cookie", rewriteSetCookie(c, cfg.GatewayPrefix, cfg.UpstreamURL))
+			}
+		}
+
+		if resp.Request != nil && isWebSocketRequest(resp.Request) {
+			return nil
+		}
+		if resp.StatusCode == http.StatusSwitchingProtocols || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified {
+			return nil
+		}
+
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		var rewrite func([]byte, string) []byte
+		switch {
+		case strings.Contains(ct, "text/html"):
+			rewrite = rewriteHTML
+		case strings.Contains(ct, "javascript") || strings.Contains(ct, "ecmascript"):
+			rewrite = rewriteJS
+		case strings.Contains(ct, "text/css"):
+			rewrite = rewriteCSS
+		}
+		if rewrite == nil {
+			return nil
+		}
+
+		body, err := decodeMaybeGzip(resp)
+		if err != nil {
+			return err
+		}
+		updated := rewrite(body, cfg.GatewayPrefix)
+		resp.Body = io.NopCloser(bytes.NewReader(updated))
+		resp.ContentLength = int64(len(updated))
+		resp.Header.Set("Content-Length", strconv.Itoa(len(updated)))
+		resp.Header.Del("ETag")
+		return nil
+	}
+
+	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		log.Printf("upstream error for %s %s: %v", r.Method, r.URL.Path, err)
+		accept := r.Header.Get("Accept")
+		if strings.Contains(accept, "text/html") && !isWebSocketRequest(r) {
+			writeStartingPage(w, cfg.UpstreamURL.String())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = fmt.Fprintf(w, `{"error":"upstream unavailable","detail":%s}`, strconv.Quote(err.Error()))
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Respect fnOS gateway admin flag when explicitly provided as non-admin.
+		if cfg.RequireAdmin {
+			if isAdmin := strings.TrimSpace(r.Header.Get("X-Trim-Isadmin")); isAdmin != "" && !strings.EqualFold(isAdmin, "true") {
+				http.Error(w, "Forbidden: fnOS administrator access required", http.StatusForbidden)
+				return
+			}
+		}
+
+		// Bare gateway prefix must redirect with trailing slash so relative assets resolve properly.
+		if cfg.GatewayPrefix != "" && r.URL.Path == cfg.GatewayPrefix {
+			target := cfg.GatewayPrefix + "/"
+			if r.URL.RawQuery != "" {
+				target += "?" + r.URL.RawQuery
+			}
+			http.Redirect(w, r, target, http.StatusFound)
+			return
+		}
+
+		proxy.ServeHTTP(w, r)
+	})
+}
+
+func main() {
+	cfg, err := loadConfig()
+	if err != nil {
+		log.Fatalf("config error: %v", err)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(cfg.SocketPath), 0o755); err != nil {
+		log.Fatalf("failed to create socket dir: %v", err)
+	}
+	if err := os.Remove(cfg.SocketPath); err != nil && !os.IsNotExist(err) {
+		log.Fatalf("failed to remove stale socket %s: %v", cfg.SocketPath, err)
+	}
+
+	ln, err := net.Listen("unix", cfg.SocketPath)
+	if err != nil {
+		log.Fatalf("failed to listen on unix socket %s: %v", cfg.SocketPath, err)
+	}
+	if err := os.Chmod(cfg.SocketPath, 0o666); err != nil {
+		log.Printf("warning: chmod socket %s failed: %v", cfg.SocketPath, err)
+	}
+
+	server := &http.Server{
+		Handler:           newHandler(cfg),
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+
+	go func() {
+		sig := <-stop
+		log.Printf("received %s, shutting down gateway proxy", sig)
+		_ = server.Close()
+		_ = os.Remove(cfg.SocketPath)
+	}()
+
+	log.Printf("komari-proxy listening on unix:%s prefix=%s upstream=%s", cfg.SocketPath, cfg.GatewayPrefix, cfg.UpstreamURL.String())
+	if err := server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		_ = os.Remove(cfg.SocketPath)
+		log.Fatalf("server error: %v", err)
+	}
+}

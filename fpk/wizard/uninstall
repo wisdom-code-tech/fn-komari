@@ -1,0 +1,33 @@
+[
+  {
+    "stepTitle": "卸载数据选项",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "请选择卸载 Komari 时的应用数据处理方式。<b>默认保留数据</b>，便于将来重装或升级时直接恢复原有节点与监控历史。"
+      },
+      {
+        "type": "radio",
+        "field": "wizard_delete_data",
+        "label": "数据处理",
+        "initValue": "false",
+        "options": [
+          {
+            "label": "保留数据（推荐：保留数据库、监控记录和配置，重装可恢复）",
+            "value": "false"
+          },
+          {
+            "label": "删除全部数据（不可恢复：清空所有数据库、备份、日志和配置）",
+            "value": "true"
+          }
+        ],
+        "rules": [
+          {
+            "required": true,
+            "message": "请选择卸载时是否删除数据"
+          }
+        ]
+      }
+    ]
+  }
+]

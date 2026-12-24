@@ -1,0 +1,23 @@
+#!/bin/bash
+set -u
+
+PKG_VAR="${TRIM_PKGVAR:-}"
+PKG_ETC="${TRIM_PKGETC:-}"
+TEMP_LOG="${TRIM_TEMP_LOGFILE:-/tmp/fn-komari.err}"
+
+DELETE_DATA="${wizard_delete_data:-false}"
+
+if [ "$DELETE_DATA" = "true" ]; then
+    # Guard against accidentally deleting unexpected paths.
+    if [ -n "$PKG_VAR" ] && [ "$PKG_VAR" != "/" ] && [ -d "$PKG_VAR" ]; then
+        rm -rf -- "${PKG_VAR:?}"/* "${PKG_VAR:?}"/.[!.]* "${PKG_VAR:?}"/..?* 2>/dev/null || {
+            printf '删除应用数据目录内容失败: %s\n' "$PKG_VAR" > "$TEMP_LOG"
+            exit 1
+        }
+    fi
+    if [ -n "$PKG_ETC" ] && [ "$PKG_ETC" != "/" ] && [ -d "$PKG_ETC" ]; then
+        rm -rf -- "${PKG_ETC:?}"/* "${PKG_ETC:?}"/.[!.]* "${PKG_ETC:?}"/..?* 2>/dev/null || true
+    fi
+fi
+
+exit 0

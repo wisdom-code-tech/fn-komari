@@ -1,0 +1,264 @@
+#!/bin/bash
+set -u
+
+APP_NAME="${TRIM_APPNAME:-fn-komari}"
+APP_DEST="${TRIM_APPDEST:-}"
+PKG_VAR="${TRIM_PKGVAR:-}"
+TEMP_LOG="${TRIM_TEMP_LOGFILE:-/tmp/${APP_NAME}.err}"
+
+KOMARI_BIN="${APP_DEST}/bin/komari"
+PROXY_BIN="${APP_DEST}/bin/komari-proxy"
+
+DATA_DIR="${PKG_VAR}/data"
+CONFIG_DIR="${PKG_VAR}/config"
+LOG_DIR="${PKG_VAR}/logs"
+CONFIG_FILE="${CONFIG_DIR}/komari.env"
+INIT_USER_FILE="${CONFIG_DIR}/.init_username"
+INIT_PASS_FILE="${CONFIG_DIR}/.init_password"
+
+KOMARI_PID_FILE="${PKG_VAR}/komari.pid"
+PROXY_PID_FILE="${PKG_VAR}/komari-proxy.pid"
+KOMARI_LOG="${LOG_DIR}/komari.log"
+PROXY_LOG="${LOG_DIR}/komari-proxy.log"
+SOCKET_PATH="${APP_DEST}/app.sock"
+GATEWAY_PREFIX="/app/${APP_NAME}"
+
+fail() {
+    local msg="$1"
+    printf '%s\n' "$msg" > "$TEMP_LOG"
+    printf '%s [ERROR] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$msg" >> "$KOMARI_LOG" 2>/dev/null || true
+    exit 1
+}
+
+log_msg() {
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$KOMARI_LOG" 2>/dev/null || true
+}
+
+ensure_dirs() {
+    [ -n "$PKG_VAR" ] && [ -n "$APP_DEST" ] || fail "缺少必要环境变量 TRIM_PKGVAR 或 TRIM_APPDEST"
+    mkdir -p "$DATA_DIR" "$CONFIG_DIR" "$LOG_DIR"
+    chmod 700 "$CONFIG_DIR" 2>/dev/null || true
+}
+
+validate_host() {
+    local h="$1"
+    [[ -n "$h" && "$h" =~ ^[][A-Za-z0-9._:-]+$ ]]
+}
+
+validate_port() {
+    local p="$1"
+    [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -ge 1 ] && [ "$p" -le 65535 ]
+}
+
+load_config() {
+    KOMARI_HOST="0.0.0.0"
+    KOMARI_PORT="25774"
+
+    if [ -f "$CONFIG_FILE" ]; then
+        local line key val
+        while IFS= read -r line || [ -n "$line" ]; do
+            line="${line%$'\r'}"
+            [[ -z "$line" || "$line" == \#* ]] && continue
+            key="${line%%=*}"
+            val="${line#*=}"
+            case "$key" in
+                KOMARI_HOST)
+                    validate_host "$val" && KOMARI_HOST="$val"
+                    ;;
+                KOMARI_PORT)
+                    validate_port "$val" && KOMARI_PORT="$val"
+                    ;;
+            esac
+        done < "$CONFIG_FILE"
+    fi
+}
+
+format_listen_addr() {
+    local host="$1"
+    local port="$2"
+    if [[ "$host" == *:* && "$host" != \[*\] ]]; then
+        printf '[%s]:%s' "$host" "$port"
+    else
+        printf '%s:%s' "$host" "$port"
+    fi
+}
+
+format_dial_host() {
+    local host="$1"
+    case "$host" in
+        ""|"0.0.0.0"|"::"|"[::]")
+            printf '127.0.0.1'
+            ;;
+        *)
+            printf '%s' "$host"
+            ;;
+    esac
+}
+
+format_upstream_url() {
+    local host
+    host="$(format_dial_host "$1")"
+    local port="$2"
+    if [[ "$host" == *:* && "$host" != \[*\] ]]; then
+        printf 'http://[%s]:%s' "$host" "$port"
+    else
+        printf 'http://%s:%s' "$host" "$port"
+    fi
+}
+
+pid_alive() {
+    local pid_file="$1"
+    if [ -f "$pid_file" ]; then
+        local pid
+        pid="$(head -n 1 "$pid_file" 2>/dev/null | tr -d '[:space:]')"
+        if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+            return 0
+        fi
+        rm -f "$pid_file"
+    fi
+    return 1
+}
+
+stop_pid() {
+    local pid_file="$1"
+    if [ ! -f "$pid_file" ]; then
+        return 0
+    fi
+    local pid
+    pid="$(head -n 1 "$pid_file" 2>/dev/null | tr -d '[:space:]')"
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid" 2>/dev/null || true
+        local i=0
+        while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 15 ]; do
+            sleep 1
+            i=$((i + 1))
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -KILL "$pid" 2>/dev/null || true
+            sleep 1
+        fi
+    fi
+    rm -f "$pid_file"
+}
+
+start_komari() {
+    if pid_alive "$KOMARI_PID_FILE"; then
+        return 0
+    fi
+    [ -x "$KOMARI_BIN" ] || fail "未找到可执行的 Komari 主程序: ${KOMARI_BIN}"
+
+    local listen_addr
+    listen_addr="$(format_listen_addr "$KOMARI_HOST" "$KOMARI_PORT")"
+    log_msg "正在启动 Komari 服务，监听地址: ${listen_addr}"
+
+    local init_user=""
+    local init_pass=""
+    local db_file="${DATA_DIR}/komari.db"
+    local is_first_init="false"
+
+    if [ ! -f "$db_file" ] && [ -f "$INIT_PASS_FILE" ]; then
+        is_first_init="true"
+        if [ -f "$INIT_USER_FILE" ]; then
+            IFS= read -r init_user < "$INIT_USER_FILE" || true
+            init_user="${init_user%$'\r'}"
+        fi
+        IFS= read -r init_pass < "$INIT_PASS_FILE" || true
+        init_pass="${init_pass%$'\r'}"
+    fi
+
+    cd "$PKG_VAR" || fail "无法切换到数据目录: ${PKG_VAR}"
+
+    if [ "$is_first_init" = "true" ] && [ -n "$init_pass" ]; then
+        ADMIN_USERNAME="${init_user:-admin}" \
+        ADMIN_PASSWORD="$init_pass" \
+        KOMARI_LISTEN="$listen_addr" \
+        TZ="${TZ:-Asia/Shanghai}" \
+        nohup "$KOMARI_BIN" server -l "$listen_addr" >> "$KOMARI_LOG" 2>&1 < /dev/null &
+    else
+        KOMARI_LISTEN="$listen_addr" \
+        TZ="${TZ:-Asia/Shanghai}" \
+        nohup "$KOMARI_BIN" server -l "$listen_addr" >> "$KOMARI_LOG" 2>&1 < /dev/null &
+    fi
+    echo $! > "$KOMARI_PID_FILE"
+
+    # Wait briefly to verify startup and clean up one-time bootstrap credentials once DB exists.
+    local i=0
+    while [ "$i" -lt 10 ]; do
+        sleep 1
+        if ! pid_alive "$KOMARI_PID_FILE"; then
+            fail "Komari 启动失败，请查看日志: ${KOMARI_LOG}"
+        fi
+        if [ -f "$db_file" ]; then
+            if [ "$is_first_init" = "true" ]; then
+                rm -f "$INIT_PASS_FILE" "$INIT_USER_FILE"
+                log_msg "检测到数据库已创建，已清理初始化凭证临时文件。"
+            fi
+            break
+        fi
+        i=$((i + 1))
+    done
+
+    pid_alive "$KOMARI_PID_FILE" || fail "Komari 启动异常退出，请查看日志: ${KOMARI_LOG}"
+}
+
+start_proxy() {
+    if pid_alive "$PROXY_PID_FILE"; then
+        return 0
+    fi
+    [ -x "$PROXY_BIN" ] || fail "未找到可执行的网关代理程序: ${PROXY_BIN}"
+
+    local upstream_url
+    upstream_url="$(format_upstream_url "$KOMARI_HOST" "$KOMARI_PORT")"
+    log_msg "正在启动 Go 统一网关代理: unix:${SOCKET_PATH} -> ${upstream_url} (prefix=${GATEWAY_PREFIX})"
+
+    rm -f "$SOCKET_PATH"
+    GATEWAY_SOCKET="$SOCKET_PATH" \
+    GATEWAY_PREFIX="$GATEWAY_PREFIX" \
+    UPSTREAM_URL="$upstream_url" \
+    REQUIRE_ADMIN="true" \
+    nohup "$PROXY_BIN" >> "$PROXY_LOG" 2>&1 < /dev/null &
+    echo $! > "$PROXY_PID_FILE"
+
+    local i=0
+    while [ "$i" -lt 5 ]; do
+        sleep 1
+        if ! pid_alive "$PROXY_PID_FILE"; then
+            fail "Go 网关代理启动失败，请查看日志: ${PROXY_LOG}"
+        fi
+        if [ -S "$SOCKET_PATH" ]; then
+            break
+        fi
+        i=$((i + 1))
+    done
+
+    pid_alive "$PROXY_PID_FILE" || fail "Go 网关代理启动异常退出，请查看日志: ${PROXY_LOG}"
+    if [ ! -S "$SOCKET_PATH" ]; then
+        fail "网关 Socket 未创建: ${SOCKET_PATH}"
+    fi
+}
+
+case "${1:-}" in
+    start)
+        ensure_dirs
+        load_config
+        start_komari
+        start_proxy
+        exit 0
+        ;;
+    stop)
+        stop_pid "$PROXY_PID_FILE"
+        stop_pid "$KOMARI_PID_FILE"
+        rm -f "$SOCKET_PATH"
+        exit 0
+        ;;
+    status)
+        if pid_alive "$KOMARI_PID_FILE" && pid_alive "$PROXY_PID_FILE"; then
+            exit 0
+        fi
+        exit 3
+        ;;
+    *)
+        printf '未知命令: %s\n' "${1:-}" > "$TEMP_LOG"
+        exit 1
+        ;;
+esac

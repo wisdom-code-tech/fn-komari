@@ -1,0 +1,243 @@
+name: Build and Release Komari FPK
+
+on:
+  schedule:
+    # Check upstream komari-monitor/komari releases every 6 hours (UTC)
+    - cron: '15 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      komari_version:
+        description: '指定上游 Komari Release tag（例如 v1.7.0，留空表示自动取 latest）'
+        required: false
+        default: ''
+      force:
+        description: '即使当前已是最新版本也强制重新构建并发布'
+        type: boolean
+        required: false
+        default: false
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: komari-monitor/komari
+  FNPACK_URL: https://static2.fnnas.com/fnpack/fnpack-1.2.3-linux-amd64
+
+jobs:
+  test:
+    name: Test Proxy & Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache-dependency-path: proxy/go.mod
+
+      - name: Vet and build Go proxy
+        working-directory: proxy
+        run: |
+          go vet ./...
+          go build ./...
+
+      - name: Check bash syntax on lifecycle and build scripts
+        run: |
+          bash -n fpk/cmd/*
+          bash -n scripts/build-fpk.sh
+
+      - name: Validate JSON files in fpk/
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          for p in [
+              Path("fpk/config/privilege"),
+              Path("fpk/config/resource"),
+              Path("fpk/app/ui/config"),
+              Path("fpk/wizard/install"),
+              Path("fpk/wizard/config"),
+              Path("fpk/wizard/uninstall"),
+          ]:
+              json.loads(p.read_text(encoding="utf-8"))
+              print(f"OK: {p}")
+          PY
+
+  check:
+    name: Check Upstream Komari Release
+    runs-on: ubuntu-latest
+    if: github.event_name != 'push'
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      upstream_tag: ${{ steps.check.outputs.upstream_tag }}
+      version: ${{ steps.check.outputs.version }}
+      amd64_url: ${{ steps.check.outputs.amd64_url }}
+      arm64_url: ${{ steps.check.outputs.arm64_url }}
+      upstream_url: ${{ steps.check.outputs.upstream_url }}
+    steps:
+      - name: Query upstream and current latest release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQ_TAG: ${{ inputs.komari_version }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ -n "${REQ_TAG}" ]; then
+            API_URL="https://api.github.com/repos/${UPSTREAM_REPO}/releases/tags/${REQ_TAG}"
+          else
+            API_URL="https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest"
+          fi
+
+          UPSTREAM_JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${GH_TOKEN}" "$API_URL")"
+          UPSTREAM_TAG="$(jq -r '.tag_name' <<< "$UPSTREAM_JSON")"
+          UPSTREAM_URL="$(jq -r '.html_url' <<< "$UPSTREAM_JSON")"
+          VERSION="${UPSTREAM_TAG#v}"
+
+          AMD64_URL="$(jq -r '.assets[] | select(.name == "komari-linux-amd64") | .browser_download_url' <<< "$UPSTREAM_JSON" | head -n 1)"
+          ARM64_URL="$(jq -r '.assets[] | select(.name == "komari-linux-arm64") | .browser_download_url' <<< "$UPSTREAM_JSON" | head -n 1)"
+
+          if [ -z "$UPSTREAM_TAG" ] || [ "$UPSTREAM_TAG" = "null" ]; then
+            echo "Failed to resolve upstream release tag." >&2
+            exit 1
+          fi
+          if [ -z "$AMD64_URL" ] || [ -z "$ARM64_URL" ]; then
+            echo "Missing komari-linux-amd64 or komari-linux-arm64 asset in ${UPSTREAM_TAG}." >&2
+            jq -r '.assets[].name' <<< "$UPSTREAM_JSON" >&2
+            exit 1
+          fi
+
+          CURRENT_TAG=""
+          CURRENT_RESP="$(curl -sSL -w '\n%{http_code}' -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${GH_TOKEN}" "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest")"
+          HTTP_CODE="$(tail -n 1 <<< "$CURRENT_RESP")"
+          if [ "$HTTP_CODE" = "200" ]; then
+            CURRENT_TAG="$(sed '$d' <<< "$CURRENT_RESP" | jq -r '.tag_name // ""')"
+          fi
+
+          echo "Upstream tag: ${UPSTREAM_TAG} (version=${VERSION})"
+          echo "Current release tag: ${CURRENT_TAG:-<none>}"
+
+          SHOULD_BUILD="false"
+          if [ "$FORCE" = "true" ] || [ -n "$REQ_TAG" ] || [ "$UPSTREAM_TAG" != "$CURRENT_TAG" ]; then
+            SHOULD_BUILD="true"
+          fi
+
+          {
+            echo "should_build=${SHOULD_BUILD}"
+            echo "upstream_tag=${UPSTREAM_TAG}"
+            echo "version=${VERSION}"
+            echo "amd64_url=${AMD64_URL}"
+            echo "arm64_url=${ARM64_URL}"
+            echo "upstream_url=${UPSTREAM_URL}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build FPK (${{ matrix.fnos_arch }})
+    needs: [test, check]
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - fnos_arch: x86
+            go_arch: amd64
+          - fnos_arch: arm
+            go_arch: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache-dependency-path: proxy/go.mod
+
+      - name: Download fnpack CLI
+        run: |
+          curl -fLsS -o /tmp/fnpack "$FNPACK_URL"
+          chmod +x /tmp/fnpack
+          /tmp/fnpack --help || true
+
+      - name: Download upstream Komari binary (${{ matrix.go_arch }})
+        env:
+          DOWNLOAD_URL: ${{ matrix.go_arch == 'amd64' && needs.check.outputs.amd64_url || needs.check.outputs.arm64_url }}
+        run: |
+          curl -fLsS -o /tmp/komari "$DOWNLOAD_URL"
+          chmod 755 /tmp/komari
+          ls -lh /tmp/komari
+
+      - name: Inspect upstream CLI flags (amd64 only)
+        if: matrix.go_arch == 'amd64'
+        run: |
+          echo "--- komari --help ---"
+          /tmp/komari --help || true
+          echo "--- komari server --help ---"
+          /tmp/komari server --help || true
+          echo "--- komari chpasswd --help ---"
+          /tmp/komari chpasswd --help || true
+
+      - name: Build FPK package
+        env:
+          FNPACK_BIN: /tmp/fnpack
+        run: |
+          scripts/build-fpk.sh "${{ matrix.fnos_arch }}" "${{ needs.check.outputs.version }}" /tmp/komari dist
+
+      - name: Upload FPK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fn-komari-${{ matrix.fnos_arch }}
+          path: dist/*.fpk
+          retention-days: 14
+
+  release:
+    name: Publish Latest GitHub Release
+    needs: [check, build]
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all FPK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: artifacts
+        run: |
+          sha256sum *.fpk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish Release (latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check.outputs.upstream_tag }}
+          name: Komari fnOS FPK ${{ needs.check.outputs.upstream_tag }}
+          make_latest: true
+          draft: false
+          prerelease: false
+          files: |
+            artifacts/*.fpk
+            artifacts/SHA256SUMS.txt
+          body: |
+            基于上游 [${{ env.UPSTREAM_REPO }} ${{ needs.check.outputs.upstream_tag }}](${{ needs.check.outputs.upstream_url }}) 自动构建的飞牛 fnOS 原生 FPK 应用包。
+
+            ### 下载说明
+            - **x86_64 (Intel/AMD NAS)**: `fn-komari_${{ needs.check.outputs.version }}_x86.fpk`
+            - **ARM64 (ARM NAS)**: `fn-komari_${{ needs.check.outputs.version }}_arm.fpk`
+
+            ### 特性
+            - 统一网关 (`/app/fn-komari/`) + 内置 Go 反向代理，桌面 iframe 内嵌打开原生管理端
+            - 支持自定义监听地址（主机）与端口（默认 `0.0.0.0:25774`），可在安装向导及应用设置中调整
+            - 初始化向导配置管理员用户名与密码（仅首次安装生效）
+            - 升级自动备份并保留原有数据库与配置
+            - 卸载可选保留数据（默认）或清空全部数据
+
+            ### 校验信息
+            详见附件 `SHA256SUMS.txt`。

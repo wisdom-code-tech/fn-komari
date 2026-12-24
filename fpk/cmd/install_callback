@@ -1,0 +1,69 @@
+#!/bin/bash
+set -u
+
+PKG_VAR="${TRIM_PKGVAR:-}"
+TEMP_LOG="${TRIM_TEMP_LOGFILE:-/tmp/fn-komari.err}"
+
+fail() {
+    printf '%s\n' "$1" > "$TEMP_LOG"
+    exit 1
+}
+
+[ -n "$PKG_VAR" ] || fail "缺少环境变量 TRIM_PKGVAR"
+
+DATA_DIR="${PKG_VAR}/data"
+CONFIG_DIR="${PKG_VAR}/config"
+LOG_DIR="${PKG_VAR}/logs"
+BACKUP_DIR="${PKG_VAR}/backups"
+CONFIG_FILE="${CONFIG_DIR}/komari.env"
+INIT_USER_FILE="${CONFIG_DIR}/.init_username"
+INIT_PASS_FILE="${CONFIG_DIR}/.init_password"
+
+mkdir -p "$DATA_DIR" "$CONFIG_DIR" "$LOG_DIR" "$BACKUP_DIR" || fail "创建应用目录失败"
+chmod 700 "$CONFIG_DIR" 2>/dev/null || true
+
+HOST="${wizard_host:-0.0.0.0}"
+PORT="${wizard_port:-25774}"
+ADMIN_USER="${wizard_username:-admin}"
+ADMIN_PASS="${wizard_password:-}"
+
+if [[ -z "$HOST" || ! "$HOST" =~ ^[][A-Za-z0-9._:-]+$ ]]; then
+    fail "监听地址格式无效: ${HOST}"
+fi
+
+if [[ ! "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+    fail "监听端口必须是 1 到 65535 之间的整数"
+fi
+
+if [ -n "${TRIM_PKGETC:-}" ]; then
+    mkdir -p "$TRIM_PKGETC" 2>/dev/null || true
+fi
+
+# Always write/update network settings; never overwrite existing DB.
+umask 077
+{
+    printf 'KOMARI_HOST=%s\n' "$HOST"
+    printf 'KOMARI_PORT=%s\n' "$PORT"
+} > "${CONFIG_FILE}.tmp" || fail "写入配置文件失败"
+mv -f "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+chmod 600 "$CONFIG_FILE"
+
+if [ -f "${DATA_DIR}/komari.db" ]; then
+    # Reinstalling after uninstall with "keep data": preserve existing database & credentials.
+    rm -f "$INIT_USER_FILE" "$INIT_PASS_FILE"
+else
+    if [ -z "$ADMIN_PASS" ]; then
+        fail "首次安装必须设置管理员密码"
+    fi
+    if [ "${#ADMIN_PASS}" -lt 6 ]; then
+        fail "管理员密码长度至少需要 6 位"
+    fi
+    if [[ ! "$ADMIN_USER" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+        fail "管理员用户名仅支持字母、数字、下划线、点或连字符"
+    fi
+    printf '%s\n' "$ADMIN_USER" > "$INIT_USER_FILE" || fail "保存初始化用户名失败"
+    printf '%s\n' "$ADMIN_PASS" > "$INIT_PASS_FILE" || fail "保存初始化密码失败"
+    chmod 600 "$INIT_USER_FILE" "$INIT_PASS_FILE"
+fi
+
+exit 0

@@ -1,0 +1,15 @@
+appname=fn-komari
+version=1.7.0
+display_name=Komari
+desc=轻量级自托管服务器监控与远程控制面板（基于 komari-monitor/komari）。通过飞牛统一网关与内置 Go 代理安全内嵌管理端，支持自定义监听地址与端口、升级保留数据及卸载可选保留或清空数据。
+maintainer=
+maintainer_url=
+distributor=
+distributor_url=
+source=thirdparty
+platform=x86
+os_min_version=1.1.3100
+desktop_uidir=ui
+desktop_applaunchname=fn-komari.main
+ctl_stop=true
+changelog=初始版本：集成 Komari 原生服务与 Go 统一网关反向代理，支持 iframe 内嵌、自定义主机/端口、初始化向导账号配置及安全升降级/卸载策略。

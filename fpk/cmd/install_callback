@@ -19,7 +19,7 @@ CONFIG_FILE="${CONFIG_DIR}/komari.env"
 INIT_USER_FILE="${CONFIG_DIR}/.init_username"
 INIT_PASS_FILE="${CONFIG_DIR}/.init_password"
 
-mkdir -p "$DATA_DIR" "$CONFIG_DIR" "$LOG_DIR" "$BACKUP_DIR" || fail "创建应用目录失败"
+mkdir_err="$(mkdir -p "$DATA_DIR" "$CONFIG_DIR" "$LOG_DIR" "$BACKUP_DIR" 2>&1)" || fail "创建应用目录失败 (${PKG_VAR}): ${mkdir_err}"
 chmod 700 "$CONFIG_DIR" 2>/dev/null || true
 
 HOST="${wizard_host:-0.0.0.0}"

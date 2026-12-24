@@ -213,6 +213,8 @@ var (
 	jsModuleBustRe   = regexp.MustCompile(`(\b(?:from|import)\s*\(?\s*)(["'])(\.\.?/[^"'?\s]+\.m?js)(["'])`)
 	jsAssetBaseRe    = regexp.MustCompile(`(\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*)(["'])/(["']\s*;\s*return\s*\x60\$\{)`)
 	jsLocNavRe       = regexp.MustCompile(`(\blocation\.(?:assign|replace)\s*\(\s*)(["'])(/[^"'\\]*)`)
+	jsLocHrefRe      = regexp.MustCompile(`(\blocation\.href\s*=\s*)(["'])(/[^"'\\]*)`)
+	jsRRDestructRe   = regexp.MustCompile(`(\{pathname:([A-Za-z_$][\w$]*),search:[A-Za-z_$][\w$]*,hash:[A-Za-z_$][\w$]*\}=[A-Za-z_$][\w$]*\|\|[A-Za-z_$][\w$]*\.location);`)
 	cssURLRe         = regexp.MustCompile(`(?i)(url\(\s*["']?)(/[^"')]+)`)
 	cspFrameAncRe    = regexp.MustCompile(`(?i)(^|;\s*)frame-ancestors[^;]*`)
 	cookiePathRe     = regexp.MustCompile(`(?i)(;\s*Path=)([^;]*)`)
@@ -291,7 +293,8 @@ func rewriteLocationPathname(src []byte) []byte {
 	i := 0
 	for i < n {
 		c := src[i]
-		// Skip single/double-quoted strings and template literals.
+		// Skip single/double-quoted strings (reset on unescaped newline so regex literals
+		// like /["']/ cannot hide the rest of the file) and template literals.
 		if c == '\'' || c == '"' || c == '`' {
 			quote := c
 			i++
@@ -299,6 +302,10 @@ func rewriteLocationPathname(src []byte) []byte {
 				if src[i] == '\\' {
 					i += 2
 					continue
+				}
+				if quote != '`' && src[i] == '\n' {
+					i++
+					break
 				}
 				if src[i] == quote {
 					i++
@@ -479,23 +486,31 @@ func rewriteJS(body []byte, prefix string) []byte {
 	out = absModRe.ReplaceAll(out, []byte("${1}${2}${3}?fnk="+cacheBustToken+"${4}"))
 	// Rewrite chunk-assetPath base: const e="/";return`${...` -> const e="<prefix>/";return`${...`
 	out = jsAssetBaseRe.ReplaceAll(out, []byte("${1}${2}"+prefix+"/${3}"))
-	// Rewrite location.assign("/") / location.replace("/...") to stay inside gateway prefix.
-	out = jsLocNavRe.ReplaceAllFunc(out, func(match []byte) []byte {
-		sub := jsLocNavRe.FindSubmatch(match)
-		if len(sub) != 4 {
-			return match
-		}
-		lead, quote, val := sub[1], sub[2], string(sub[3])
-		if strings.HasPrefix(val, "//") || val == prefix || strings.HasPrefix(val, prefix+"/") {
-			return match
-		}
-		var b bytes.Buffer
-		b.Write(lead)
-		b.Write(quote)
-		b.WriteString(prefix)
-		b.WriteString(val)
-		return b.Bytes()
-	})
+	// Rewrite location.assign("/") / location.replace("/...") / location.href="/" to stay inside gateway prefix.
+	rewriteLocTarget := func(re *regexp.Regexp, data []byte) []byte {
+		return re.ReplaceAllFunc(data, func(match []byte) []byte {
+			sub := re.FindSubmatch(match)
+			if len(sub) != 4 {
+				return match
+			}
+			lead, quote, val := sub[1], sub[2], string(sub[3])
+			if strings.HasPrefix(val, "//") || val == prefix || strings.HasPrefix(val, prefix+"/") {
+				return match
+			}
+			var b bytes.Buffer
+			b.Write(lead)
+			b.Write(quote)
+			b.WriteString(prefix)
+			b.WriteString(val)
+			return b.Bytes()
+		})
+	}
+	out = rewriteLocTarget(jsLocNavRe, out)
+	out = rewriteLocTarget(jsLocHrefRe, out)
+	// Fix React Router createBrowserHistory destructuring:
+	//   {pathname:f,search:h,hash:p}=u||r.location;
+	// Without stripping here, React Router matches "/app/fn-komari/install" and renders 404.
+	out = jsRRDestructRe.ReplaceAll(out, []byte("${1};${2}=(window.__FN_STRIP__||String)(${2});"))
 
 	return rewriteLocationPathname(out)
 }

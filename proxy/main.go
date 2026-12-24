@@ -209,7 +209,8 @@ var (
 	htmlAttrRe       = regexp.MustCompile(`(?i)(\b(?:src|href|action|poster|data-src)\s*=\s*)(["'])(/[^"'\\]*)`)
 	headOpenRe       = regexp.MustCompile(`(?i)<head(?:\s[^>]*)?>`)
 	jsRootPathRe     = regexp.MustCompile(`(["'\x60])(/(?:assets|api|themes|images|img|static|fonts|locales|icons|favicon|manifest\.json|manifest\.webmanifest|robots\.txt|sw\.js)[^"'\x60\s)]*)`)
-	jsVitePreloadRe  = regexp.MustCompile(`(\breturn\s*)(["'])/(["']\s*\+\s*[A-Za-z_$][\w$]*)`)
+	jsVitePreloadRe  = regexp.MustCompile(`(\breturn\s*)(["'])/(["']\s*\+\s*)([A-Za-z_$][\w$]*)([},;)\s])`)
+	jsModuleBustRe   = regexp.MustCompile(`(\b(?:from|import)\s*\(?\s*)(["'])(\.\.?/[^"'?\s]+\.m?js)(["'])`)
 	jsAssetBaseRe    = regexp.MustCompile(`(\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*)(["'])/(["']\s*;\s*return\s*\x60\$\{)`)
 	jsLocNavRe       = regexp.MustCompile(`(\blocation\.(?:assign|replace)\s*\(\s*)(["'])(/[^"'\\]*)`)
 	cssURLRe         = regexp.MustCompile(`(?i)(url\(\s*["']?)(/[^"')]+)`)
@@ -447,8 +448,35 @@ func rewriteJS(body []byte, prefix string) []byte {
 		return b.Bytes()
 	})
 
-	// Rewrite Vite preload helper: return"/"+a -> return"<prefix>/"+a
-	out = jsVitePreloadRe.ReplaceAll(out, []byte("${1}${2}"+prefix+"/${3}"))
+	// Rewrite Vite preload helper: return"/"+ident -> return"<prefix>/"+ident+(ident.indexOf("?")<0?"?fnk=<tok>":"")
+	// so dynamically preloaded CSS/JS chunks stay aligned with the cache-busted HTML entry URL.
+	out = jsVitePreloadRe.ReplaceAllFunc(out, func(match []byte) []byte {
+		sub := jsVitePreloadRe.FindSubmatch(match)
+		if len(sub) != 6 {
+			return match
+		}
+		ret, quote, plus, ident, trail := sub[1], sub[2], sub[3], sub[4], sub[5]
+		var b bytes.Buffer
+		b.Write(ret)
+		b.Write(quote)
+		b.WriteString(prefix)
+		b.WriteByte('/')
+		b.Write(plus)
+		b.Write(ident)
+		b.WriteString(`+(`)
+		b.Write(ident)
+		b.WriteString(`.indexOf("?")<0?"?fnk=`)
+		b.WriteString(cacheBustToken)
+		b.WriteString(`":"")`)
+		b.Write(trail)
+		return b.Bytes()
+	})
+	// Keep all relative ES module imports on the exact same ?fnk= URL as the HTML entry
+	// script so browsers never load a duplicate un-busted copy from stale immutable cache.
+	out = jsModuleBustRe.ReplaceAll(out, []byte("${1}${2}${3}?fnk="+cacheBustToken+"${4}"))
+	// Also append ?fnk= to any rewritten absolute module import under <prefix>/assets/*.js.
+	absModRe := regexp.MustCompile(`(\b(?:from|import)\s*\(?\s*)(["'])(` + regexp.QuoteMeta(prefix) + `/assets/[^"'?\s]+\.m?js)(["'])`)
+	out = absModRe.ReplaceAll(out, []byte("${1}${2}${3}?fnk="+cacheBustToken+"${4}"))
 	// Rewrite chunk-assetPath base: const e="/";return`${...` -> const e="<prefix>/";return`${...`
 	out = jsAssetBaseRe.ReplaceAll(out, []byte("${1}${2}"+prefix+"/${3}"))
 	// Rewrite location.assign("/") / location.replace("/...") to stay inside gateway prefix.

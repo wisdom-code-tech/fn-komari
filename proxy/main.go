@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -171,18 +172,26 @@ func buildShimScript(prefix string) string {
 		`if(typeof u==="string"&&u.charAt(0)==="/"&&u.charAt(1)!=="/"){u=add(u);}` +
 		`return origReplace.call(this,state,title,u);` +
 		`};` +
+		`if(navigator.serviceWorker&&navigator.serviceWorker.register){` +
+		`var origSW=navigator.serviceWorker.register.bind(navigator.serviceWorker);` +
+		`navigator.serviceWorker.register=function(scriptURL,options){` +
+		`var su=add((scriptURL instanceof URL)?scriptURL.toString():scriptURL);` +
+		`var opts=options?Object.assign({},options):{};` +
+		`opts.scope=typeof opts.scope==="string"?add(opts.scope):(P+"/");` +
+		`return origSW(su,opts);` +
+		`};` +
+		`}` +
 		`})();</script>`
 }
 
 var (
-	htmlAttrRe       = regexp.MustCompile(`(?i)(\b(?:src|href|action|poster|data-src)\s*=\s*)(["'])(/[^"'\\]*)`)
-	headOpenRe       = regexp.MustCompile(`(?i)<head(?:\s[^>]*)?>`)
-	jsRootPathRe     = regexp.MustCompile(`(["'\x60])(/(?:assets|api|themes|images|img|static|fonts|locales|icons|favicon|manifest\.json|manifest\.webmanifest|robots\.txt|sw\.js)[^"'\x60\s)]*)`)
-	jsLocPathnameRe  = regexp.MustCompile(`\b(?:(?:window|self|globalThis|[A-Za-z_$][\w$]*)\.)?location\.pathname\b`)
-	cssURLRe         = regexp.MustCompile(`(?i)(url\(\s*["']?)(/[^"')]+)`)
-	cspFrameAncRe    = regexp.MustCompile(`(?i)(^|;\s*)frame-ancestors[^;]*`)
-	cookiePathRe     = regexp.MustCompile(`(?i)(;\s*Path=)([^;]*)`)
-	cookieDomainRe   = regexp.MustCompile(`(?i);\s*Domain=[^;]*`)
+	htmlAttrRe     = regexp.MustCompile(`(?i)(\b(?:src|href|action|poster|data-src)\s*=\s*)(["'])(/[^"'\\]*)`)
+	headOpenRe     = regexp.MustCompile(`(?i)<head(?:\s[^>]*)?>`)
+	jsRootPathRe   = regexp.MustCompile(`(["'\x60])(/(?:assets|api|themes|images|img|static|fonts|locales|icons|favicon|manifest\.json|manifest\.webmanifest|robots\.txt|sw\.js)[^"'\x60\s)]*)`)
+	cssURLRe       = regexp.MustCompile(`(?i)(url\(\s*["']?)(/[^"')]+)`)
+	cspFrameAncRe  = regexp.MustCompile(`(?i)(^|;\s*)frame-ancestors[^;]*`)
+	cookiePathRe   = regexp.MustCompile(`(?i)(;\s*Path=)([^;]*)`)
+	cookieDomainRe = regexp.MustCompile(`(?i);\s*Domain=[^;]*`)
 )
 
 func rewriteHTML(body []byte, prefix string) []byte {
@@ -222,6 +231,167 @@ func rewriteHTML(body []byte, prefix string) []byte {
 	return out
 }
 
+func isIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+func isSpaceByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+// rewriteLocationPathname wraps read occurrences of [chain.]location.pathname
+// with (window.__FN_STRIP__||String)(...), skipping strings, comments, member
+// accesses after "." / "?." / ").", and assignment targets.
+func rewriteLocationPathname(src []byte) []byte {
+	const needle = "location.pathname"
+	n := len(src)
+	if !bytes.Contains(src, []byte(needle)) {
+		return src
+	}
+
+	var out bytes.Buffer
+	out.Grow(n + 128)
+	lastCopy := 0
+	i := 0
+	for i < n {
+		c := src[i]
+		// Skip single/double-quoted strings and template literals.
+		if c == '\'' || c == '"' || c == '`' {
+			quote := c
+			i++
+			for i < n {
+				if src[i] == '\\' {
+					i += 2
+					continue
+				}
+				if src[i] == quote {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// Skip line comments.
+		if c == '/' && i+1 < n && src[i+1] == '/' {
+			i += 2
+			for i < n && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Skip block comments.
+		if c == '/' && i+1 < n && src[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
+				i++
+			}
+			i += 2
+			continue
+		}
+
+		// Match exact identifier "location.pathname".
+		if c == 'l' && i+len(needle) <= n && string(src[i:i+len(needle)]) == needle {
+			end := i + len(needle)
+			// Must end at a non-identifier boundary.
+			if end < n && isIdentChar(src[end]) {
+				i++
+				continue
+			}
+
+			// Walk backward to include any simple identifier.identifier prefix chain
+			// (e.g. window.location.pathname, e.contentWindow.location.pathname).
+			chainStart := i
+			if chainStart > 0 && src[chainStart-1] == '.' {
+				j := chainStart
+				for j > 0 && src[j-1] == '.' {
+					// Avoid breaking optional chaining "?."
+					if j-2 >= 0 && src[j-2] == '?' {
+						break
+					}
+					k := j - 1
+					if k == 0 || !isIdentChar(src[k-1]) {
+						break
+					}
+					for k > 0 && isIdentChar(src[k-1]) {
+						k--
+					}
+					chainStart = k
+					j = k
+				}
+			} else if chainStart > 0 && isIdentChar(src[chainStart-1]) {
+				// Part of a larger identifier like "mylocation.pathname".
+				i++
+				continue
+			}
+
+			// Check preceding non-space byte: never insert "(" after "." (covers ".", "?.", ").") or "delete".
+			p := chainStart
+			for p > 0 && isSpaceByte(src[p-1]) {
+				p--
+			}
+			if p > 0 && src[p-1] == '.' {
+				i = end
+				continue
+			}
+			if p >= 6 && string(src[p-6:p]) == "delete" && (p == 6 || !isIdentChar(src[p-7])) {
+				i = end
+				continue
+			}
+
+			// Check trailing non-space bytes: skip assignments and ++ / --.
+			q := end
+			for q < n && isSpaceByte(src[q]) {
+				q++
+			}
+			if q < n {
+				ch := src[q]
+				if ch == '=' {
+					next := byte(0)
+					if q+1 < n {
+						next = src[q+1]
+					}
+					if next != '=' && next != '>' {
+						i = end
+						continue
+					}
+				}
+				if (ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '%' || ch == '&' || ch == '|' || ch == '^') && q+1 < n && (src[q+1] == '=' || src[q+1] == ch) {
+					if src[q+1] == '=' {
+						i = end
+						continue
+					}
+					if (ch == '+' || ch == '-') && src[q+1] == ch {
+						i = end
+						continue
+					}
+				}
+				if ch == '?' && q+2 < n && src[q+1] == '?' && src[q+2] == '=' {
+					i = end
+					continue
+				}
+			}
+
+			// Flush bytes before chainStart (avoid going backwards if we already emitted past chainStart).
+			if chainStart >= lastCopy {
+				out.Write(src[lastCopy:chainStart])
+				out.WriteString("(window.__FN_STRIP__||String)(")
+				out.Write(src[chainStart:end])
+				out.WriteByte(')')
+				lastCopy = end
+			}
+			i = end
+			continue
+		}
+		i++
+	}
+	if lastCopy == 0 {
+		return src
+	}
+	out.Write(src[lastCopy:])
+	return out.Bytes()
+}
+
 func rewriteJS(body []byte, prefix string) []byte {
 	if prefix == "" {
 		return body
@@ -242,33 +412,61 @@ func rewriteJS(body []byte, prefix string) []byte {
 		return b.Bytes()
 	})
 
-	// Strip gateway prefix on location.pathname reads while leaving assignments intact.
-	locs := jsLocPathnameRe.FindAllIndex(out, -1)
-	if len(locs) > 0 {
-		var b bytes.Buffer
-		b.Grow(len(out) + len(locs)*44)
-		prev := 0
-		for _, loc := range locs {
-			start, end := loc[0], loc[1]
-			b.Write(out[prev:start])
-			expr := out[start:end]
-			rest := bytes.TrimLeft(out[end:], " \t\r\n")
-			isAssign := len(rest) > 0 && rest[0] == '=' && (len(rest) == 1 || (rest[1] != '=' && rest[1] != '>'))
-			if isAssign {
-				b.Write(expr)
-			} else {
-				b.WriteString("(window.__FN_STRIP__?window.__FN_STRIP__(")
-				b.Write(expr)
-				b.WriteString("):")
-				b.Write(expr)
-				b.WriteString(")")
-			}
-			prev = end
-		}
-		b.Write(out[prev:])
-		out = b.Bytes()
+	return rewriteLocationPathname(out)
+}
+
+func rewriteManifestJSON(body []byte, prefix string) []byte {
+	var data map[string]any
+	if err := json.Unmarshal(body, &data); err != nil {
+		return nil
 	}
-	return out
+	prefixPath := func(v string) string {
+		if v == "" || strings.HasPrefix(v, "//") || v == prefix || strings.HasPrefix(v, prefix+"/") {
+			return v
+		}
+		if strings.HasPrefix(v, "/") {
+			return prefix + v
+		}
+		return v
+	}
+	for _, key := range []string{"start_url", "scope"} {
+		if s, ok := data[key].(string); ok {
+			data[key] = prefixPath(s)
+		}
+	}
+	if _, ok := data["start_url"]; !ok {
+		data["start_url"] = prefix + "/"
+	}
+	if _, ok := data["scope"]; !ok {
+		data["scope"] = prefix + "/"
+	}
+	if icons, ok := data["icons"].([]any); ok {
+		for _, item := range icons {
+			if m, ok := item.(map[string]any); ok {
+				if src, ok := m["src"].(string); ok {
+					m["src"] = prefixPath(src)
+				}
+			}
+		}
+	}
+	updated, err := json.Marshal(data)
+	if err != nil {
+		return nil
+	}
+	return updated
+}
+
+func defaultManifestJSON(prefix string) []byte {
+	data := map[string]any{
+		"name":       "Komari",
+		"short_name": "Komari",
+		"start_url":  prefix + "/",
+		"scope":      prefix + "/",
+		"display":    "standalone",
+		"icons":      []any{},
+	}
+	b, _ := json.Marshal(data)
+	return b
 }
 
 func rewriteCSS(body []byte, prefix string) []byte {
@@ -522,7 +720,35 @@ func newHandler(cfg Config) http.Handler {
 			return nil
 		}
 
+		reqPath := ""
+		if resp.Request != nil {
+			reqPath = resp.Request.URL.Path
+		}
+		if cfg.GatewayPrefix != "" && (reqPath == "/sw.js" || strings.HasSuffix(reqPath, "/sw.js")) {
+			resp.Header.Set("Service-Worker-Allowed", cfg.GatewayPrefix+"/")
+		}
+
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+
+		// Fix manifest.json / manifest.webmanifest responses (including SPA HTML fallback).
+		if cfg.GatewayPrefix != "" && (strings.HasSuffix(reqPath, "/manifest.json") || strings.HasSuffix(reqPath, "/manifest.webmanifest")) {
+			body, err := decodeMaybeGzip(resp)
+			if err != nil {
+				return err
+			}
+			updated := rewriteManifestJSON(body, cfg.GatewayPrefix)
+			if updated == nil {
+				updated = defaultManifestJSON(cfg.GatewayPrefix)
+				resp.StatusCode = http.StatusOK
+			}
+			resp.Header.Set("Content-Type", "application/manifest+json; charset=utf-8")
+			resp.Body = io.NopCloser(bytes.NewReader(updated))
+			resp.ContentLength = int64(len(updated))
+			resp.Header.Set("Content-Length", strconv.Itoa(len(updated)))
+			resp.Header.Del("ETag")
+			return nil
+		}
+
 		var rewrite func([]byte, string) []byte
 		switch {
 		case strings.Contains(ct, "text/html"):

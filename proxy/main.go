@@ -742,6 +742,7 @@ func newHandler(cfg Config) http.Handler {
 				resp.StatusCode = http.StatusOK
 			}
 			resp.Header.Set("Content-Type", "application/manifest+json; charset=utf-8")
+			resp.Header.Set("Cache-Control", "no-cache")
 			resp.Body = io.NopCloser(bytes.NewReader(updated))
 			resp.ContentLength = int64(len(updated))
 			resp.Header.Set("Content-Length", strconv.Itoa(len(updated)))
@@ -767,6 +768,15 @@ func newHandler(cfg Config) http.Handler {
 			return err
 		}
 		updated := rewrite(body, cfg.GatewayPrefix)
+		if cfg.GatewayPrefix != "" && strings.HasSuffix(reqPath, "/registerSW.js") {
+			updated = bytes.ReplaceAll(updated, []byte(`scope: '/'`), []byte(`scope: '`+cfg.GatewayPrefix+`/'`))
+			updated = bytes.ReplaceAll(updated, []byte(`scope:"/"`), []byte(`scope:"`+cfg.GatewayPrefix+`/"`))
+			updated = bytes.ReplaceAll(updated, []byte(`scope:'/'`), []byte(`scope:'`+cfg.GatewayPrefix+`/'`))
+		}
+		// Prevent browsers from pinning rewritten assets with upstream "immutable" headers.
+		if strings.Contains(strings.ToLower(resp.Header.Get("Cache-Control")), "immutable") || strings.HasSuffix(reqPath, "/registerSW.js") {
+			resp.Header.Set("Cache-Control", "no-cache")
+		}
 		resp.Body = io.NopCloser(bytes.NewReader(updated))
 		resp.ContentLength = int64(len(updated))
 		resp.Header.Set("Content-Length", strconv.Itoa(len(updated)))

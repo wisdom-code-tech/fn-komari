@@ -22,6 +22,9 @@ import (
 	"time"
 )
 
+// cacheBustToken forces browsers to bypass stale immutable asset caches after proxy upgrades/restarts.
+var cacheBustToken = fmt.Sprintf("%x", time.Now().Unix())
+
 type Config struct {
 	SocketPath    string
 	GatewayPrefix string
@@ -181,38 +184,70 @@ func buildShimScript(prefix string) string {
 		`return origSW(su,opts);` +
 		`};` +
 		`}` +
+		`var origSetAttr=Element.prototype.setAttribute;` +
+		`Element.prototype.setAttribute=function(name,value){` +
+		`if(typeof value==="string"&&/^(href|src|action|poster)$/i.test(name)){` +
+		`var tag=this.tagName;` +
+		`if(tag==="LINK"||tag==="SCRIPT"||tag==="IMG"||tag==="SOURCE"||tag==="VIDEO"||tag==="AUDIO"||tag==="IFRAME"){value=add(value);}` +
+		`}` +
+		`return origSetAttr.call(this,name,value);` +
+		`};` +
+		`function patchURLProp(proto,prop){` +
+		`if(!proto)return;` +
+		`var d=Object.getOwnPropertyDescriptor(proto,prop);` +
+		`if(!d||!d.set)return;` +
+		`Object.defineProperty(proto,prop,{configurable:true,enumerable:d.enumerable,get:d.get,set:function(v){return d.set.call(this,typeof v==="string"?add(v):v);}});` +
+		`}` +
+		`patchURLProp(typeof HTMLLinkElement!=="undefined"&&HTMLLinkElement.prototype,"href");` +
+		`patchURLProp(typeof HTMLScriptElement!=="undefined"&&HTMLScriptElement.prototype,"src");` +
+		`patchURLProp(typeof HTMLImageElement!=="undefined"&&HTMLImageElement.prototype,"src");` +
+		`patchURLProp(typeof HTMLSourceElement!=="undefined"&&HTMLSourceElement.prototype,"src");` +
 		`})();</script>`
 }
 
 var (
-	htmlAttrRe     = regexp.MustCompile(`(?i)(\b(?:src|href|action|poster|data-src)\s*=\s*)(["'])(/[^"'\\]*)`)
-	headOpenRe     = regexp.MustCompile(`(?i)<head(?:\s[^>]*)?>`)
-	jsRootPathRe   = regexp.MustCompile(`(["'\x60])(/(?:assets|api|themes|images|img|static|fonts|locales|icons|favicon|manifest\.json|manifest\.webmanifest|robots\.txt|sw\.js)[^"'\x60\s)]*)`)
-	cssURLRe       = regexp.MustCompile(`(?i)(url\(\s*["']?)(/[^"')]+)`)
-	cspFrameAncRe  = regexp.MustCompile(`(?i)(^|;\s*)frame-ancestors[^;]*`)
-	cookiePathRe   = regexp.MustCompile(`(?i)(;\s*Path=)([^;]*)`)
-	cookieDomainRe = regexp.MustCompile(`(?i);\s*Domain=[^;]*`)
+	htmlAttrRe       = regexp.MustCompile(`(?i)(\b(?:src|href|action|poster|data-src)\s*=\s*)(["'])(/[^"'\\]*)`)
+	headOpenRe       = regexp.MustCompile(`(?i)<head(?:\s[^>]*)?>`)
+	jsRootPathRe     = regexp.MustCompile(`(["'\x60])(/(?:assets|api|themes|images|img|static|fonts|locales|icons|favicon|manifest\.json|manifest\.webmanifest|robots\.txt|sw\.js)[^"'\x60\s)]*)`)
+	jsVitePreloadRe  = regexp.MustCompile(`(\breturn\s*)(["'])/(["']\s*\+\s*[A-Za-z_$][\w$]*)`)
+	jsAssetBaseRe    = regexp.MustCompile(`(\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*)(["'])/(["']\s*;\s*return\s*\x60\$\{)`)
+	jsLocNavRe       = regexp.MustCompile(`(\blocation\.(?:assign|replace)\s*\(\s*)(["'])(/[^"'\\]*)`)
+	cssURLRe         = regexp.MustCompile(`(?i)(url\(\s*["']?)(/[^"')]+)`)
+	cspFrameAncRe    = regexp.MustCompile(`(?i)(^|;\s*)frame-ancestors[^;]*`)
+	cookiePathRe     = regexp.MustCompile(`(?i)(;\s*Path=)([^;]*)`)
+	cookieDomainRe   = regexp.MustCompile(`(?i);\s*Domain=[^;]*`)
 )
 
 func rewriteHTML(body []byte, prefix string) []byte {
 	if prefix == "" {
 		return body
 	}
-	// Rewrite root-relative HTML attributes.
+	// Rewrite root-relative HTML attributes and append cache-bust param on local assets
+	// so browsers never stay pinned on stale immutable JS/CSS after proxy upgrades.
 	out := htmlAttrRe.ReplaceAllFunc(body, func(match []byte) []byte {
 		sub := htmlAttrRe.FindSubmatch(match)
 		if len(sub) != 4 {
 			return match
 		}
 		attr, quote, val := sub[1], sub[2], string(sub[3])
-		if strings.HasPrefix(val, "//") || val == prefix || strings.HasPrefix(val, prefix+"/") {
+		if strings.HasPrefix(val, "//") {
 			return match
+		}
+		rewritten := val
+		if val != prefix && !strings.HasPrefix(val, prefix+"/") {
+			rewritten = prefix + val
+		}
+		if strings.HasPrefix(rewritten, prefix+"/assets/") && !strings.Contains(rewritten, "fnk=") {
+			if strings.Contains(rewritten, "?") {
+				rewritten += "&fnk=" + cacheBustToken
+			} else {
+				rewritten += "?fnk=" + cacheBustToken
+			}
 		}
 		var b bytes.Buffer
 		b.Write(attr)
 		b.Write(quote)
-		b.WriteString(prefix)
-		b.WriteString(val)
+		b.WriteString(rewritten)
 		return b.Bytes()
 	})
 
@@ -406,6 +441,28 @@ func rewriteJS(body []byte, prefix string) []byte {
 			return match
 		}
 		var b bytes.Buffer
+		b.Write(quote)
+		b.WriteString(prefix)
+		b.WriteString(val)
+		return b.Bytes()
+	})
+
+	// Rewrite Vite preload helper: return"/"+a -> return"<prefix>/"+a
+	out = jsVitePreloadRe.ReplaceAll(out, []byte("${1}${2}"+prefix+"/${3}"))
+	// Rewrite chunk-assetPath base: const e="/";return`${...` -> const e="<prefix>/";return`${...`
+	out = jsAssetBaseRe.ReplaceAll(out, []byte("${1}${2}"+prefix+"/${3}"))
+	// Rewrite location.assign("/") / location.replace("/...") to stay inside gateway prefix.
+	out = jsLocNavRe.ReplaceAllFunc(out, func(match []byte) []byte {
+		sub := jsLocNavRe.FindSubmatch(match)
+		if len(sub) != 4 {
+			return match
+		}
+		lead, quote, val := sub[1], sub[2], string(sub[3])
+		if strings.HasPrefix(val, "//") || val == prefix || strings.HasPrefix(val, prefix+"/") {
+			return match
+		}
+		var b bytes.Buffer
+		b.Write(lead)
 		b.Write(quote)
 		b.WriteString(prefix)
 		b.WriteString(val)

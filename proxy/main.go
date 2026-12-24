@@ -470,9 +470,10 @@ func rewriteJS(body []byte, prefix string) []byte {
 		b.WriteByte('/')
 		b.Write(plus)
 		b.Write(ident)
-		b.WriteString(`+(`)
+		// Only append ?fnk= to JS modules so Vite's m.endsWith(".css") check stays true.
+		b.WriteString(`+(/\.m?js$/i.test(`)
 		b.Write(ident)
-		b.WriteString(`.indexOf("?")<0?"?fnk=`)
+		b.WriteString(`)?"?fnk=`)
 		b.WriteString(cacheBustToken)
 		b.WriteString(`":"")`)
 		b.Write(trail)
@@ -743,6 +744,12 @@ func newHandler(cfg Config) http.Handler {
 	origDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		origHost := req.Host
+		if fwdHost := strings.TrimSpace(req.Header.Get("X-Forwarded-Host")); fwdHost != "" {
+			// Behind fnOS nginx, X-Forwarded-Host carries the real browser host[:port].
+			if origHost == "" || origHost == "unix" || origHost == "localhost" {
+				origHost = fwdHost
+			}
+		}
 		origProto := req.Header.Get("X-Forwarded-Proto")
 		if origProto == "" {
 			if req.TLS != nil {
@@ -777,14 +784,24 @@ func newHandler(cfg Config) http.Handler {
 		if !isWebSocketRequest(req) {
 			req.Header.Del("Accept-Encoding")
 		}
-		// Adjust same-origin WebSocket Origin header to match upstream host so origin checks pass.
-		if isWebSocketRequest(req) {
-			if origin := req.Header.Get("Origin"); origin != "" {
-				if ou, err := url.Parse(origin); err == nil && (strings.EqualFold(ou.Host, origHost) || origHost == "") {
-					ou.Scheme = cfg.UpstreamURL.Scheme
-					ou.Host = cfg.UpstreamURL.Host
-					req.Header.Set("Origin", ou.String())
+		// Rewrite same-origin Origin / Referer headers to match upstream host so Komari's
+		// cors_origin_check_enabled accepts proxied POST /api/rpc2 and WebSocket upgrades
+		// while still rejecting genuine cross-origin requests.
+		if origin := req.Header.Get("Origin"); origin != "" {
+			if ou, err := url.Parse(origin); err == nil && (origHost == "" || strings.EqualFold(ou.Host, origHost)) {
+				ou.Scheme = cfg.UpstreamURL.Scheme
+				ou.Host = cfg.UpstreamURL.Host
+				req.Header.Set("Origin", ou.String())
+			}
+		}
+		if ref := req.Header.Get("Referer"); ref != "" {
+			if ru, err := url.Parse(ref); err == nil && origHost != "" && strings.EqualFold(ru.Host, origHost) {
+				ru.Scheme = cfg.UpstreamURL.Scheme
+				ru.Host = cfg.UpstreamURL.Host
+				if cfg.GatewayPrefix != "" && strings.HasPrefix(ru.Path, cfg.GatewayPrefix+"/") {
+					ru.Path = strings.TrimPrefix(ru.Path, cfg.GatewayPrefix)
 				}
+				req.Header.Set("Referer", ru.String())
 			}
 		}
 	}

@@ -13,8 +13,6 @@ DATA_DIR="${PKG_VAR}/data"
 CONFIG_DIR="${PKG_VAR}/config"
 LOG_DIR="${PKG_VAR}/logs"
 CONFIG_FILE="${CONFIG_DIR}/komari.env"
-INIT_USER_FILE="${CONFIG_DIR}/.init_username"
-INIT_PASS_FILE="${CONFIG_DIR}/.init_password"
 
 KOMARI_PID_FILE="${PKG_VAR}/komari.pid"
 PROXY_PID_FILE="${PKG_VAR}/komari-proxy.pid"
@@ -141,57 +139,6 @@ stop_pid() {
     rm -f "$pid_file"
 }
 
-auto_complete_install() {
-    local dial_host="$1"
-    local port="$2"
-    local init_user="$3"
-    local init_pass="$4"
-    local base_url
-    base_url="$(format_upstream_url "$dial_host" "$port")"
-
-    if ! command -v curl >/dev/null 2>&1; then
-        log_msg "未检测到 curl，跳过自动完成 /api/install/complete，请打开页面完成初始化。"
-        return 0
-    fi
-
-    local status_json=""
-    local i=0
-    while [ "$i" -lt 15 ]; do
-        status_json="$(curl -fsS --max-time 3 "${base_url}/api/install/status" 2>/dev/null || true)"
-        if [ -n "$status_json" ]; then
-            break
-        fi
-        sleep 1
-        i=$((i + 1))
-    done
-
-    if [[ "$status_json" == *'"required":false'* ]]; then
-        rm -f "$INIT_PASS_FILE" "$INIT_USER_FILE"
-        return 0
-    fi
-    if [[ "$status_json" != *'"required":true'* ]]; then
-        return 0
-    fi
-
-    local payload=""
-    if command -v python3 >/dev/null 2>&1; then
-        payload="$(INIT_U="$init_user" INIT_P="$init_pass" python3 -c 'import json,os; print(json.dumps({"username":os.environ["INIT_U"],"password":os.environ["INIT_P"],"sitename":"Komari Monitor","description":"A simple server monitor tool","metric_dsn":""}))' 2>/dev/null || true)"
-    fi
-    if [ -z "$payload" ]; then
-        log_msg "无法构造初始化 JSON，跳过自动完成，请打开页面手动完成初始化。"
-        return 0
-    fi
-
-    local resp=""
-    resp="$(printf '%s' "$payload" | curl -fsS --max-time 10 -X POST -H 'Content-Type: application/json' --data-binary @- "${base_url}/api/install/complete" 2>/dev/null || true)"
-    if [[ "$resp" == *'"status":"success"'* ]]; then
-        rm -f "$INIT_PASS_FILE" "$INIT_USER_FILE"
-        log_msg "已自动使用安装向导账号完成 Komari 初始化。"
-    else
-        log_msg "自动初始化未完成，请打开管理端完成初始化向导。"
-    fi
-}
-
 start_komari() {
     if pid_alive "$KOMARI_PID_FILE"; then
         return 0
@@ -202,43 +149,11 @@ start_komari() {
     listen_addr="$(format_listen_addr "$KOMARI_HOST" "$KOMARI_PORT")"
     log_msg "正在启动 Komari 服务，监听地址: ${listen_addr}"
 
-    local init_user=""
-    local init_pass=""
-    local db_file="${DATA_DIR}/komari.db"
-    local is_first_init="false"
-
-    if [ ! -f "$db_file" ] && [ -f "$INIT_PASS_FILE" ]; then
-        is_first_init="true"
-        if [ -f "$INIT_USER_FILE" ]; then
-            IFS= read -r init_user < "$INIT_USER_FILE" || true
-            init_user="${init_user%$'\r'}"
-        fi
-        IFS= read -r init_pass < "$INIT_PASS_FILE" || true
-        init_pass="${init_pass%$'\r'}"
-    elif [ -f "$INIT_PASS_FILE" ]; then
-        # Support completing Komari v1.7+ /install mode if DB exists but wizard hasn't been completed yet.
-        is_first_init="true"
-        if [ -f "$INIT_USER_FILE" ]; then
-            IFS= read -r init_user < "$INIT_USER_FILE" || true
-            init_user="${init_user%$'\r'}"
-        fi
-        IFS= read -r init_pass < "$INIT_PASS_FILE" || true
-        init_pass="${init_pass%$'\r'}"
-    fi
-
     cd "$PKG_VAR" || fail "无法切换到数据目录: ${PKG_VAR}"
 
-    if [ "$is_first_init" = "true" ] && [ -n "$init_pass" ]; then
-        ADMIN_USERNAME="${init_user:-admin}" \
-        ADMIN_PASSWORD="$init_pass" \
-        KOMARI_LISTEN="$listen_addr" \
-        TZ="${TZ:-Asia/Shanghai}" \
-        nohup "$KOMARI_BIN" server -l "$listen_addr" >> "$KOMARI_LOG" 2>&1 < /dev/null &
-    else
-        KOMARI_LISTEN="$listen_addr" \
-        TZ="${TZ:-Asia/Shanghai}" \
-        nohup "$KOMARI_BIN" server -l "$listen_addr" >> "$KOMARI_LOG" 2>&1 < /dev/null &
-    fi
+    KOMARI_LISTEN="$listen_addr" \
+    TZ="${TZ:-Asia/Shanghai}" \
+    nohup "$KOMARI_BIN" server -l "$listen_addr" >> "$KOMARI_LOG" 2>&1 < /dev/null &
     echo $! > "$KOMARI_PID_FILE"
 
     # Wait briefly to verify startup.
@@ -248,21 +163,13 @@ start_komari() {
         if ! pid_alive "$KOMARI_PID_FILE"; then
             fail "Komari 启动失败，请查看日志: ${KOMARI_LOG}"
         fi
-        if [ -f "$db_file" ]; then
+        if [ -f "${DATA_DIR}/komari.db" ]; then
             break
         fi
         i=$((i + 1))
     done
 
     pid_alive "$KOMARI_PID_FILE" || fail "Komari 启动异常退出，请查看日志: ${KOMARI_LOG}"
-
-    # Auto-complete Komari v1.7+ install wizard with credentials from fnOS install wizard.
-    if [ "$is_first_init" = "true" ] && [ -n "$init_pass" ]; then
-        auto_complete_install "$KOMARI_HOST" "$KOMARI_PORT" "${init_user:-admin}" "$init_pass"
-        if [ -f "$db_file" ] && [ ! -f "$INIT_PASS_FILE" ]; then
-            log_msg "检测到数据库与账号初始化已完成，已清理临时凭证文件。"
-        fi
-    fi
 }
 
 start_proxy() {

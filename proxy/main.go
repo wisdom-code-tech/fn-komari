@@ -102,6 +102,7 @@ func buildShimScript(prefix string) string {
 		`if(!P||window.__FN_KOMARI_SHIM__)return;` +
 		`window.__FN_KOMARI_SHIM__=true;` +
 		`window.__FN_GATEWAY_PREFIX__=P;` +
+		`window.TURBOPACK_CHUNK_BASE_PATH=P+"/_next/";` +
 		`function strip(p){` +
 		`if(typeof p!=="string")return p;` +
 		`if(p===P)return "/";` +
@@ -122,6 +123,10 @@ func buildShimScript(prefix string) string {
 		`}` +
 		`}catch(e){}` +
 		`return u;` +
+		`}` +
+		`function addSrcset(ss){` +
+		`if(typeof ss!=="string"||!ss)return ss;` +
+		`return ss.replace(/(^|,\s*)(\/[^\s,]+)/g,function(m,lead,u){return u.charAt(1)==="/"?m:(lead+add(u));});` +
 		`}` +
 		`window.__FN_STRIP__=strip;` +
 		`window.__FN_ADD__=add;` +
@@ -149,6 +154,7 @@ func buildShimScript(prefix string) string {
 		`var nu=add((u instanceof URL)?u.toString():u);` +
 		`return arguments.length>1?new OrigWS(nu,protocols):new OrigWS(nu);` +
 		`};` +
+		`if(Object.setPrototypeOf){Object.setPrototypeOf(WrappedWS,OrigWS);}` +
 		`WrappedWS.prototype=OrigWS.prototype;` +
 		`WrappedWS.CONNECTING=OrigWS.CONNECTING;` +
 		`WrappedWS.OPEN=OrigWS.OPEN;` +
@@ -162,17 +168,20 @@ func buildShimScript(prefix string) string {
 		`var nu=add((u instanceof URL)?u.toString():u);` +
 		`return arguments.length>1?new OrigES(nu,cfg):new OrigES(nu);` +
 		`};` +
+		`if(Object.setPrototypeOf){Object.setPrototypeOf(WrappedES,OrigES);}` +
 		`WrappedES.prototype=OrigES.prototype;` +
 		`window.EventSource=WrappedES;` +
 		`}` +
 		`var origPush=history.pushState;` +
 		`history.pushState=function(state,title,u){` +
-		`if(typeof u==="string"&&u.charAt(0)==="/"&&u.charAt(1)!=="/"){u=add(u);}` +
+		`if(typeof u==="string"){u=add(u);}` +
+		`else if(typeof URL!=="undefined"&&u instanceof URL){u=add(u.toString());}` +
 		`return origPush.call(this,state,title,u);` +
 		`};` +
 		`var origReplace=history.replaceState;` +
 		`history.replaceState=function(state,title,u){` +
-		`if(typeof u==="string"&&u.charAt(0)==="/"&&u.charAt(1)!=="/"){u=add(u);}` +
+		`if(typeof u==="string"){u=add(u);}` +
+		`else if(typeof URL!=="undefined"&&u instanceof URL){u=add(u.toString());}` +
 		`return origReplace.call(this,state,title,u);` +
 		`};` +
 		`if(navigator.serviceWorker&&navigator.serviceWorker.register){` +
@@ -186,22 +195,29 @@ func buildShimScript(prefix string) string {
 		`}` +
 		`var origSetAttr=Element.prototype.setAttribute;` +
 		`Element.prototype.setAttribute=function(name,value){` +
-		`if(typeof value==="string"&&/^(href|src|action|poster)$/i.test(name)){` +
+		`if(typeof value==="string"){` +
 		`var tag=this.tagName;` +
+		`if(/^(href|src|action|poster)$/i.test(name)){` +
 		`if(tag==="LINK"||tag==="SCRIPT"||tag==="IMG"||tag==="SOURCE"||tag==="VIDEO"||tag==="AUDIO"||tag==="IFRAME"){value=add(value);}` +
+		`}else if(/^(srcset|imagesrcset)$/i.test(name)){` +
+		`if(tag==="LINK"||tag==="IMG"||tag==="SOURCE"){value=addSrcset(value);}` +
+		`}` +
 		`}` +
 		`return origSetAttr.call(this,name,value);` +
 		`};` +
-		`function patchURLProp(proto,prop){` +
+		`function patchURLProp(proto,prop,fn){` +
 		`if(!proto)return;` +
 		`var d=Object.getOwnPropertyDescriptor(proto,prop);` +
 		`if(!d||!d.set)return;` +
-		`Object.defineProperty(proto,prop,{configurable:true,enumerable:d.enumerable,get:d.get,set:function(v){return d.set.call(this,typeof v==="string"?add(v):v);}});` +
+		`Object.defineProperty(proto,prop,{configurable:true,enumerable:d.enumerable,get:d.get,set:function(v){return d.set.call(this,typeof v==="string"?(fn||add)(v):v);}});` +
 		`}` +
 		`patchURLProp(typeof HTMLLinkElement!=="undefined"&&HTMLLinkElement.prototype,"href");` +
+		`patchURLProp(typeof HTMLLinkElement!=="undefined"&&HTMLLinkElement.prototype,"imageSrcset",addSrcset);` +
 		`patchURLProp(typeof HTMLScriptElement!=="undefined"&&HTMLScriptElement.prototype,"src");` +
 		`patchURLProp(typeof HTMLImageElement!=="undefined"&&HTMLImageElement.prototype,"src");` +
+		`patchURLProp(typeof HTMLImageElement!=="undefined"&&HTMLImageElement.prototype,"srcset",addSrcset);` +
 		`patchURLProp(typeof HTMLSourceElement!=="undefined"&&HTMLSourceElement.prototype,"src");` +
+		`patchURLProp(typeof HTMLSourceElement!=="undefined"&&HTMLSourceElement.prototype,"srcset",addSrcset);` +
 		`if(window.open){` +
 		`var origWinOpen=window.open;` +
 		`window.open=function(u){` +
@@ -220,11 +236,25 @@ func buildShimScript(prefix string) string {
 		`}});` +
 		`}` +
 		`}catch(e){}` +
-		`document.addEventListener("click",function(e){` +
+		`function findRootRelAnchor(e){` +
 		`var a=e.target&&e.target.closest?e.target.closest("a[href]"):null;` +
-		`if(!a)return;` +
+		`if(!a)return null;` +
 		`var raw=a.getAttribute("href");` +
-		`if(!raw||raw.charAt(0)!=="/"||raw.charAt(1)==="/"||raw===P||raw.indexOf(P+"/")===0)return;` +
+		`if(!raw||raw.charAt(0)!=="/"||raw.charAt(1)==="/"||raw===P||raw.indexOf(P+"/")===0)return null;` +
+		`return{a:a,raw:raw};` +
+		`}` +
+		`window.addEventListener("contextmenu",function(e){` +
+		`var m=findRootRelAnchor(e);` +
+		`if(m){m.a.setAttribute("href",add(m.raw));}` +
+		`});` +
+		`window.addEventListener("auxclick",function(e){` +
+		`var m=findRootRelAnchor(e);` +
+		`if(m){m.a.setAttribute("href",add(m.raw));}` +
+		`});` +
+		`window.addEventListener("click",function(e){` +
+		`var m=findRootRelAnchor(e);` +
+		`if(!m)return;` +
+		`var a=m.a,raw=m.raw;` +
 		`if((a.target&&a.target!=="_self")||a.hasAttribute("download")||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button===1){` +
 		`a.setAttribute("href",add(raw));` +
 		`return;` +
@@ -239,8 +269,13 @@ func buildShimScript(prefix string) string {
 
 var (
 	htmlAttrRe       = regexp.MustCompile(`(?i)(\b(?:src|href|action|poster|data-src)\s*=\s*)(["'])(/[^"'\\]*)`)
+	htmlSrcsetRe     = regexp.MustCompile(`(?i)(\b(?:srcset|imagesrcset)\s*=\s*)(["'])([^"']*)(["'])`)
+	htmlSrcsetItemRe = regexp.MustCompile(`(^|,\s*)(/[^\s,]+)`)
 	headOpenRe       = regexp.MustCompile(`(?i)<head(?:\s[^>]*)?>`)
-	jsRootPathRe     = regexp.MustCompile(`(["'\x60])(/(?:assets|api|themes|images|img|static|fonts|locales|icons|favicon|manifest\.json|manifest\.webmanifest|robots\.txt|sw\.js)[^"'\x60\s)]*)`)
+	jsRootPathRe     = regexp.MustCompile(`(["'\x60])(/(?:_next/(?:static|image|data)/|assets|api|themes|images|img|static|fonts|locales|icons|favicon|manifest\.json|manifest\.webmanifest|robots\.txt|sw\.js)[^"'\x60\s)]*)`)
+	jsHostPathRe     = regexp.MustCompile(`(\$\{(?:window\.)?location\.(?:host|origin)\})(/(?:api|themes|assets|_next)/[^"'\x60\s)]*)`)
+	jsTurbopackRe    = regexp.MustCompile(`(TURBOPACK_CHUNK_BASE_PATH\s*\?\s*TURBOPACK_CHUNK_BASE_PATH\s*:\s*["'])/_next/(["'])`)
+	jsWebpackBaseRe  = regexp.MustCompile(`(\b[A-Za-z_$][\w$]*\.p\s*=\s*["'])/_next/(["'])`)
 	jsVitePreloadRe  = regexp.MustCompile(`(\breturn\s*)(["'])/(["']\s*\+\s*)([A-Za-z_$][\w$]*)([},;)\s])`)
 	jsModuleBustRe   = regexp.MustCompile(`(\b(?:from|import)\s*\(?\s*)(["'])(\.\.?/[^"'?\s]+\.m?js)(["'])`)
 	jsAssetBaseRe    = regexp.MustCompile(`(\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*)(["'])/(["']\s*;\s*return\s*\x60\$\{)`)
@@ -255,8 +290,8 @@ func rewriteHTML(body []byte, prefix string) []byte {
 	if prefix == "" {
 		return body
 	}
-	// Rewrite root-relative HTML attributes and append cache-bust param on local assets
-	// so browsers never stay pinned on stale immutable JS/CSS after proxy upgrades.
+	// Rewrite root-relative HTML attributes and append cache-bust param on local Vite /assets/
+	// (Note: never append ?fnk= to Next.js /_next/ chunks because Turbopack keys chunk promises by exact src URL).
 	out := htmlAttrRe.ReplaceAllFunc(body, func(match []byte) []byte {
 		sub := htmlAttrRe.FindSubmatch(match)
 		if len(sub) != 4 {
@@ -283,6 +318,43 @@ func rewriteHTML(body []byte, prefix string) []byte {
 		b.WriteString(rewritten)
 		return b.Bytes()
 	})
+
+	// Rewrite srcset / imagesrcset root-relative URLs (e.g. Next.js <Image>).
+	out = htmlSrcsetRe.ReplaceAllFunc(out, func(match []byte) []byte {
+		sub := htmlSrcsetRe.FindSubmatch(match)
+		if len(sub) != 5 {
+			return match
+		}
+		attr, openQ, val, closeQ := sub[1], sub[2], sub[3], sub[4]
+		rewrittenVal := htmlSrcsetItemRe.ReplaceAllFunc(val, func(item []byte) []byte {
+			parts := htmlSrcsetItemRe.FindSubmatch(item)
+			if len(parts) != 3 {
+				return item
+			}
+			lead, u := parts[1], string(parts[2])
+			if strings.HasPrefix(u, "//") || u == prefix || strings.HasPrefix(u, prefix+"/") {
+				return item
+			}
+			var ib bytes.Buffer
+			ib.Write(lead)
+			ib.WriteString(prefix)
+			ib.WriteString(u)
+			return ib.Bytes()
+		})
+		var b bytes.Buffer
+		b.Write(attr)
+		b.Write(openQ)
+		b.Write(rewrittenVal)
+		b.Write(closeQ)
+		return b.Bytes()
+	})
+
+	// Rewrite Next.js RSC flight / inline JSON "/_next/..." references (e.g. self.__next_f stylesheet hints)
+	// so React 19 hydration matches the rewritten <head> <link rel="stylesheet" href="<prefix>/_next/..."> tags.
+	out = bytes.ReplaceAll(out, []byte(`\"/_next/`), []byte(`\"`+prefix+`/_next/`))
+	out = bytes.ReplaceAll(out, []byte(`"/_next/`), []byte(`"`+prefix+`/_next/`))
+	out = bytes.ReplaceAll(out, []byte(`'/_next/`), []byte(`'`+prefix+`/_next/`))
+	out = bytes.ReplaceAll(out, []byte(`\"/favicon.ico\"`), []byte(`\"`+prefix+`/favicon.ico\"`))
 
 	// Rewrite inline script/style references in HTML gently.
 	shim := []byte(buildShimScript(prefix))
@@ -667,6 +739,26 @@ func rewriteJS(body []byte, prefix string) []byte {
 		return b.Bytes()
 	})
 
+	// Rewrite template-literal URLs like `${window.location.host}/api/clients`.
+	out = jsHostPathRe.ReplaceAllFunc(out, func(match []byte) []byte {
+		sub := jsHostPathRe.FindSubmatch(match)
+		if len(sub) != 3 {
+			return match
+		}
+		hostExpr, val := sub[1], string(sub[2])
+		if val == prefix || strings.HasPrefix(val, prefix+"/") {
+			return match
+		}
+		var b bytes.Buffer
+		b.Write(hostExpr)
+		b.WriteString(prefix)
+		b.WriteString(val)
+		return b.Bytes()
+	})
+	// Rewrite Next.js Turbopack & Webpack chunk base path defaults ("/_next/" -> "<prefix>/_next/").
+	out = jsTurbopackRe.ReplaceAll(out, []byte("${1}"+prefix+"/_next/${2}"))
+	out = jsWebpackBaseRe.ReplaceAll(out, []byte("${1}"+prefix+"/_next/${2}"))
+
 	// Rewrite Vite preload helper: return"/"+ident -> return"<prefix>/"+ident+(ident.indexOf("?")<0?"?fnk=<tok>":"")
 	// so dynamically preloaded CSS/JS chunks stay aligned with the cache-busted HTML entry URL.
 	out = jsVitePreloadRe.ReplaceAllFunc(out, func(match []byte) []byte {
@@ -985,8 +1077,11 @@ func newHandler(cfg Config) http.Handler {
 			req.Header.Set("Connection", "Upgrade")
 			req.Header.Set("Upgrade", "websocket")
 		} else {
-			// Keep loopback responses uncompressed so HTML/JS/CSS rewriting is straightforward and fast.
+			// Keep loopback responses uncompressed and avoid upstream 304 Not Modified on raw
+			// file mtime/ETag so rewritten HTML/JS/CSS always reflect the running proxy version.
 			req.Header.Del("Accept-Encoding")
+			req.Header.Del("If-Modified-Since")
+			req.Header.Del("If-None-Match")
 		}
 	}
 
@@ -1074,14 +1169,13 @@ func newHandler(cfg Config) http.Handler {
 			updated = bytes.ReplaceAll(updated, []byte(`scope:"/"`), []byte(`scope:"`+cfg.GatewayPrefix+`/"`))
 			updated = bytes.ReplaceAll(updated, []byte(`scope:'/'`), []byte(`scope:'`+cfg.GatewayPrefix+`/'`))
 		}
-		// Prevent browsers from pinning rewritten assets with upstream "immutable" headers.
-		if strings.Contains(strings.ToLower(resp.Header.Get("Cache-Control")), "immutable") || strings.HasSuffix(reqPath, "/registerSW.js") {
-			resp.Header.Set("Cache-Control", "no-cache")
-		}
+		// Never allow browsers to pin rewritten HTML/JS/CSS without revalidation across theme/proxy updates.
+		resp.Header.Set("Cache-Control", "no-cache")
+		resp.Header.Del("ETag")
+		resp.Header.Del("Last-Modified")
 		resp.Body = io.NopCloser(bytes.NewReader(updated))
 		resp.ContentLength = int64(len(updated))
 		resp.Header.Set("Content-Length", strconv.Itoa(len(updated)))
-		resp.Header.Del("ETag")
 		return nil
 	}
 
